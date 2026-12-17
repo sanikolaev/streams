@@ -460,4 +460,4 @@ jobs:
           STREAMS_MASTER_REVIEW: "1"
         run: |
           php --version
-          mvn -B -Dtest=MasterScalerCapacityTest test
+          mvn -B -DskipTests=false -Dmaven.test.skip=false -Dtest=MasterScalerCapacityTest test
