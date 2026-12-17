@@ -16,6 +16,8 @@ import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -251,6 +253,44 @@ class WorkerTest {
 
         verify(mockConsumer).commitRecordedOffsets();
         assertFalse(worker.isProcessingByTimerRan);
+    }
+
+    @Test
+    void testDrainWaitsForInFlightTimerCommitAndStopsNewWork() throws Exception {
+        CountDownLatch processing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch drained = new CountDownLatch(1);
+        when(mockManticoreBatch.processByTimer()).thenAnswer(invocation -> {
+            processing.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("test did not release in-flight batch");
+            }
+            return true;
+        });
+        Thread timer = new Thread(worker::processBatchByTimer);
+        Thread shutdown = new Thread(() -> {
+            worker.drainOnShutdown();
+            drained.countDown();
+        });
+        timer.start();
+        try {
+            assertTrue(processing.await(5, TimeUnit.SECONDS));
+            shutdown.start();
+            assertFalse(drained.await(100, TimeUnit.MILLISECONDS));
+            verify(mockConsumer, never()).commitRecordedOffsets();
+        } finally {
+            release.countDown();
+            timer.join(5000);
+            shutdown.join(5000);
+        }
+        assertFalse(timer.isAlive());
+        assertFalse(shutdown.isAlive());
+        assertEquals(0L, drained.getCount());
+        verify(mockConsumer).commitRecordedOffsets();
+        worker.processBatchByTimer();
+        worker.pollAndProcess();
+        verify(mockManticoreBatch, times(1)).processByTimer();
+        verify(mockConsumer, never()).consume();
     }
 
     @SuppressWarnings("unchecked")

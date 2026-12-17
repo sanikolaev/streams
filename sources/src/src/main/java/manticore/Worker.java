@@ -39,7 +39,7 @@ public class Worker {
     private final String processingName;
     public volatile boolean isProcessingByTimerRan = false;
     private volatile boolean stopping = false;
-    private final ReentrantLock batchLock = new ReentrantLock();
+    private final ReentrantLock batchLock = new ReentrantLock(true);
     private static final Path DRAIN_MARKER = Path.of("/var/run/streams-drain/worker-active");
     private final ManticoreConnector manticoreConnector;
     private final WorkerConfig config;
@@ -439,7 +439,12 @@ public class Worker {
 
     protected void processBatchByTimer() {
         // The poll thread and timer must not process/commit concurrently.
-        if (!batchLock.tryLock()) {
+        try {
+            // A fair, interruptible lock lets the timer run between polls
+            // even when the consumer is continuously polling.
+            batchLock.lockInterruptibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             return;
         }
         if (stopping) {
