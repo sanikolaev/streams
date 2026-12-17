@@ -84,10 +84,10 @@ k get statefulset "$PIPELINE" -o json | jq \
    spec: ($template.spec | .restartPolicy = "Never" | .terminationGracePeriodSeconds = 30 |
      .volumes += [{name: "data", emptyDir: {}}, {name: "review-proxy", configMap: {name: $fixture}}] |
      .containers = [
-       ($manticore | .name = "manticore" | .env |= override({PIPELINE: $pipeline, MANTICORE_SERVICE_PATH: ("."+$fixture+"."+$namespace+".svc.cluster.local"), MANTICORE_RULES: "text=id", TELEGRAM_TOKEN: "", TELEGRAM_CHAT_ID: ""})),
+       ($manticore | .name = "manticore" | .env |= override({PIPELINE: $pipeline, MANTICORE_SERVICE_PATH: ("."+$fixture+"."+$namespace+".svc.cluster.local"), MANTICORE_RULES: "text=title", TELEGRAM_TOKEN: "", TELEGRAM_CHAT_ID: ""})),
        ($template.spec.containers[] | select(.name | endswith("-worker")) | .name = "worker" |
          .env |= override({LABEL: $pipeline, KAFKA_INPUT_TOPIC: $input, KAFKA_OUTPUT_TOPIC: $output,
-          KAFKA_GROUP_NAME: $group, TRANSFORM_RULES: "id=>id", MANTICORE_FIELDS: "text=id", OUTPUT_DOCS: "1000",
+          KAFKA_GROUP_NAME: $group, TRANSFORM_RULES: "title=>title", MANTICORE_FIELDS: "text=title", OUTPUT_DOCS: "1000",
           MANTICORE_HOST: "localhost:9306", MANTICORE_HTTP_PORT: "19308", MAX_BATCH_SIZE: "1", KAFKA_MAX_POLL_RECORDS: "1",
           INACTIVITY_THRESHOLD: "0", MIN_THREADS: "1", MAX_THREADS: "1", SUSPEND: "0", JSLT_CONFIG: "", SCALER_HOST: "127.0.0.1:1"}))
      ] |
@@ -98,7 +98,7 @@ k wait --for=condition=Ready "pod/$pod" --timeout=300s
 sql "INSERT INTO ${pipeline}_cluster:pq (id, query, filters, tags) VALUES (1, 'controlmarker | drainmarker', '', '')"
 
 # Verify the actual worker, rule, and proxy with a completed control batch.
-produce '{"id":"controlmarker"}'
+produce '{"id":"control","title":"controlmarker"}'
 deadline=$((SECONDS + 120))
 until [[ $(offset || true) == 1 && $(end_offset || true) == 1 ]]; do
   (( SECONDS < deadline )) || { echo 'TEST SETUP: control batch did not produce and commit exactly one record' >&2; exit 1; }
@@ -106,7 +106,7 @@ until [[ $(offset || true) == 1 && $(end_offset || true) == 1 ]]; do
 done
 echo 'Control batch delivered and committed; injecting a delayed PQ request'
 
-produce '{"id":"drainmarker"}' &
+produce '{"id":"drain","title":"drainmarker"}' &
 producer=$!
 deadline=$((SECONDS + 90))
 entered=''
