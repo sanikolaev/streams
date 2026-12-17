@@ -107,6 +107,9 @@ public class ScalingMetrics {
             metrics.put("groupLag", group.lag);
             metrics.put("groupMembers", group.members);
             metrics.put("groupStable", group.stable ? 1 : 0);
+            if (group.partitions > 0) {
+                metrics.put("groupPartitions", group.partitions);
+            }
         }
 
         Worker.getLogger().info("[ScalingMetrics] Sending metrics for process {} to scaler {}: Lag: {}, Label: {}, Batch size: {}/{}",

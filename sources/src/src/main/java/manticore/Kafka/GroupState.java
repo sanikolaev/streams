@@ -12,10 +12,17 @@ public class GroupState {
     public final int members;
     /** The group is in the Stable state (no rebalance in progress) */
     public final boolean stable;
+    /** Number of partitions across input topics; zero means unknown. */
+    public final int partitions;
 
     public GroupState(long lag, int members, boolean stable) {
+        this(lag, members, stable, 0);
+    }
+
+    public GroupState(long lag, int members, boolean stable, int partitions) {
         this.lag = lag;
         this.members = members;
         this.stable = stable;
+        this.partitions = partitions;
     }
 }

@@ -41,7 +41,7 @@ RUN mkdir -p /etc/manticoresearch/plugins /var/log/supervisor \
     && chown manticore /etc/manticoresearch /etc/manticoresearch/plugins /var/log/supervisor \
     && chown -R manticore /var/log/manticore /var/lib/manticore /var/run/manticore
 
-COPY --chown=manticore:manticore composer.json replica.php alter.php quorum.php env_reader.php /etc/manticoresearch/
+COPY --chown=manticore:manticore composer.json replica.php alter.php quorum.php quorum_recovery.php env_reader.php /etc/manticoresearch/
 COPY --chown=manticore:manticore --chmod=0755 manticore.conf starter.sh l_probe.sh r_probe.sh quorum_fixer.sh /etc/manticoresearch/
 COPY --chown=manticore:manticore lang_package/en.pak lang_package/de.pak lang_package/ru.pak /usr/share/manticore/
 COPY supervisord.conf /etc/supervisord.conf

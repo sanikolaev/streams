@@ -54,6 +54,8 @@ spec:
                 topologyKey: kubernetes.io/hostname
               weight: 100
       volumes:
+        - name: worker-drain
+          emptyDir: {}
         - name: configmap-p{{ PROCESS }}
           configMap:
             name: configmap-p{{ PROCESS }}
@@ -67,8 +69,20 @@ spec:
         lifecycle:
           preStop:
             exec:
-              command: ["searchd","--stopwait"]
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  # The worker receives SIGTERM in parallel. Give its active
+                  # batch and offset commit time to finish before stopping PQ.
+                  deadline=$(( $(date +%s) + 22 ))
+                  while [ -f /var/run/streams-drain/worker-active ] && [ "$(date +%s)" -lt "$deadline" ]; do
+                    sleep 1
+                  done
+                  exec searchd --stopwait
         volumeMounts:
+        - name: worker-drain
+          mountPath: /var/run/streams-drain
         - name: data
           mountPath: /var/lib/manticore/
         - name: configmap-p{{ PROCESS }}
@@ -126,6 +140,9 @@ spec:
       - name: {{ NAME }}-m{{ STREAM_ID }}-worker
         image: {{ Values.worker.image.repository }}:{{ Values.worker.image.tag }}
         imagePullPolicy: {{ Values.worker.image.imagePullPolicy }}
+        volumeMounts:
+        - name: worker-drain
+          mountPath: /var/run/streams-drain
         env:
           - name: LABEL
             value: "m{{ STREAM_ID }}"

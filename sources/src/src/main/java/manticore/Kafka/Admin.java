@@ -91,6 +91,6 @@ public class Admin {
             }
         }
 
-        return new GroupState(lag, description.members().size(), description.state() == ConsumerGroupState.STABLE);
+        return new GroupState(lag, description.members().size(), description.state() == ConsumerGroupState.STABLE, request.size());
     }
 }

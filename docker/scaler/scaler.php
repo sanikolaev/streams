@@ -19,6 +19,7 @@ class Scaler
     private $groupLag = null;
     private $groupMembers = null;
     private $groupStable = null;
+    private $groupPartitions = null;
     private $readyReplicas = 0;
     private $rolloutInProgress = false;
     private int $nextScaling = 0;
@@ -78,6 +79,7 @@ class Scaler
                 'groupLag',
                 'groupMembers',
                 'groupStable',
+                'groupPartitions',
             ] as $k
         ) {
             if (isset($_POST[$k])) {
@@ -131,6 +133,7 @@ class Scaler
                 'groupLag'                => $this->groupLag,
                 'groupMembers'            => $this->groupMembers,
                 'groupStable'             => (int)$this->groupStable === 1,
+                'groupPartitions'         => $this->groupPartitions,
                 'docsPerSecond'           => $this->docsPerSecond,
                 'threads'                 => $this->threads,
                 'readyReplicas'           => $this->readyReplicas,
@@ -250,29 +253,24 @@ class Scaler
         }
 
         if ($from !== null) {
-            $this->deleteRemovedReplicaClaim($from);
+            $this->retainRemovedReplicaClaim($from);
         }
     }
 
     /**
-     * Only the scaler's own scale-down deletes a claim: a manual scale to 0 or a deleted statefulset
-     * keeps all data. The claim is in use until its pod is gone, Kubernetes removes it after that.
+     * Kubernetes offers no atomic check of StatefulSet replicas when deleting a
+     * separate PVC. Even a fresh GET followed by DELETE has a race with a
+     * concurrent scale-up. Retain the claim instead of risking active data.
+     * Operators may clean up confirmed stale claims under a maintenance lock.
      */
-    private function deleteRemovedReplicaClaim(int $from): void
+    private function retainRemovedReplicaClaim(int $from): void
     {
         $claim = ScalingDecision::removedReplicaClaim("$this->releaseName-$this->label-pipeline", $from, (int)$this->threads);
         if ($claim === null) {
             return;
         }
 
-        $request = $this->curl->delete(
-            "https://kubernetes.default.svc/api/v1/namespaces/$this->namespace/persistentvolumeclaims/$claim"
-        );
-        if (($request['status'] ?? '') === Curl::STATUS_ERROR) {
-            $this->log('Failed to delete the claim '.$claim.' of the removed replica: '.json_encode($this->curl->getErrors()));
-        } else {
-            $this->log('Deleted the claim '.$claim.' of the removed replica');
-        }
+        $this->log('Retaining claim '.$claim.' after scale-down (automatic deletion is unsafe during concurrent scaling)');
     }
 
     /**

@@ -18,6 +18,7 @@ final class ScalingDecisionTest extends TestCase
             'groupLag'                => 0,
             'groupMembers'            => 3,
             'groupStable'             => true,
+            'groupPartitions'         => 4,
             'docsPerSecond'           => 1000,
             'threads'                 => 3,
             'readyReplicas'           => 3,
@@ -131,6 +132,20 @@ final class ScalingDecisionTest extends TestCase
         $decision = ScalingDecision::decide($this->report(['groupLag' => 10, 'docsPerSecond' => 0]));
 
         $this->assertSame('up', $decision['scale']);
+    }
+
+    public function testScaleUpCannotExceedPartitions(): void
+    {
+        foreach ([2, 3, null] as $partitions) {
+            $state = ['groupPartitions' => $partitions, 'groupLag' => 90000, 'ownLag' => 90000];
+            $this->assertNull(ScalingDecision::decide($this->report($state))['scale']);
+            $this->assertNull(ScalingDecision::decide($this->report($state + [
+                'lastQueryProcessingTime' => 5, 'maxQueryProcessingTime' => 2,
+            ]))['scale']);
+        }
+        $this->assertSame('down', ScalingDecision::decide($this->report([
+            'groupPartitions' => 2, 'groupLag' => 0,
+        ]))['scale']);
     }
 
     public function testRemovedReplicaClaim(): void
