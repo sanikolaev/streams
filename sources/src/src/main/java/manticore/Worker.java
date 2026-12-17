@@ -155,7 +155,13 @@ public class Worker {
             logOffset();
             fatalExit("Consumer loop failed", e);
         } finally {
-            consumer.close();
+            // Closing Kafka must not race with an in-flight timer commit.
+            batchLock.lock();
+            try {
+                consumer.close();
+            } finally {
+                batchLock.unlock();
+            }
         }
     }
 

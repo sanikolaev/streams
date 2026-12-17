@@ -293,6 +293,61 @@ class WorkerTest {
         verify(mockConsumer, never()).consume();
     }
 
+    @Test
+    void testConsumerCloseCannotOvertakeTimerCommitDuringShutdown() throws Exception {
+        CountDownLatch timerProcessing = new CountDownLatch(1);
+        CountDownLatch releaseTimer = new CountDownLatch(1);
+        CountDownLatch loopBetweenPolls = new CountDownLatch(1);
+        CountDownLatch releaseLoop = new CountDownLatch(1);
+        when(mockManticoreBatch.processByTimer()).thenAnswer(invocation -> {
+            timerProcessing.countDown();
+            if (!releaseTimer.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("test did not release timer");
+            }
+            return true;
+        });
+        doAnswer(invocation -> {
+            loopBetweenPolls.countDown();
+            if (!releaseLoop.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("test did not release consumer loop");
+            }
+            return null;
+        }).when(worker).pollAndProcess();
+
+        Thread loop = new Thread(worker::runConsumerLoop);
+        Thread timer = new Thread(worker::processBatchByTimer);
+        Thread shutdown = new Thread(worker::drainOnShutdown);
+        loop.start();
+        try {
+            assertTrue(loopBetweenPolls.await(5, TimeUnit.SECONDS));
+            timer.start();
+            assertTrue(timerProcessing.await(5, TimeUnit.SECONDS));
+            shutdown.start();
+            // The shutdown thread waits on the lock after setting stopping.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (shutdown.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertEquals(Thread.State.TIMED_WAITING, shutdown.getState());
+            releaseLoop.countDown();
+            loop.join(100);
+            assertTrue(loop.isAlive(), "consumer close must wait for the timer");
+            verify(mockConsumer, never()).close();
+        } finally {
+            releaseLoop.countDown();
+            releaseTimer.countDown();
+            timer.join(5000);
+            loop.join(5000);
+            shutdown.join(5000);
+        }
+        assertFalse(timer.isAlive());
+        assertFalse(loop.isAlive());
+        assertFalse(shutdown.isAlive());
+        var order = inOrder(mockConsumer);
+        order.verify(mockConsumer).commitRecordedOffsets();
+        order.verify(mockConsumer).close();
+    }
+
     @SuppressWarnings("unchecked")
     private ManticoreCliResult resultRows(Map<String, Object>... rows) {
         org.json.JSONArray data = new org.json.JSONArray();
