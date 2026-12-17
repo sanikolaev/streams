@@ -1,6 +1,9 @@
 package manticore;
 
 import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -34,7 +37,10 @@ public class Worker {
     private final Logger logger;
     protected final String instanceLabel;
     private final String processingName;
-    public boolean isProcessingByTimerRan = false;
+    public volatile boolean isProcessingByTimerRan = false;
+    private volatile boolean stopping = false;
+    private final ReentrantLock batchLock = new ReentrantLock();
+    private static final Path DRAIN_MARKER = Path.of("/var/run/streams-drain/worker-active");
     private final ManticoreConnector manticoreConnector;
     private final WorkerConfig config;
     private final Consumer consumer;
@@ -71,21 +77,7 @@ public class Worker {
         this.inputGroupName = config.getInputGroupName();
         initializePrometheusLabels(config.getProcessLabel(), this.inputTopic, this.inputGroupName);
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            for (int i = 0; i < 600; i++) {
-                if (isProcessingByTimerRan) {
-                    logger.warn("[Worker] Waiting for query thread to finish for process {}", processLabel);
-                    try {
-                        Thread.sleep(100);
-                    } catch (InterruptedException e) {
-                        throw new RuntimeException(e);
-                    }
-                } else {
-                    break;
-                }
-            }
-            shutdownScheduler();
-        }));
+        Runtime.getRuntime().addShutdownHook(new Thread(this::drainOnShutdown, "worker-drain"));
 
         if (suspend == 1) {
             logger.info("[Worker] Suspending execution for 1 day for process {}", processLabel);
@@ -155,7 +147,7 @@ public class Worker {
 
     protected void runConsumerLoop() {
         try {
-            while (true) {
+            while (!stopping) {
                 pollAndProcess();
             }
         } catch (Exception e) {
@@ -179,6 +171,17 @@ public class Worker {
     }
 
     protected void pollAndProcess() {
+        batchLock.lock();
+        try {
+            if (!stopping) {
+                pollAndProcessLocked();
+            }
+        } finally {
+            batchLock.unlock();
+        }
+    }
+
+    private void pollAndProcessLocked() {
         if (needSendLag) {
             getLAG(consumer);
             needSendLag = false;
@@ -405,6 +408,9 @@ public class Worker {
     }
 
     protected void runScheduledTask(String taskName, Runnable task) {
+        if (stopping) {
+            return;
+        }
         try {
             task.run();
         } catch (IllegalStateException e) {
@@ -432,6 +438,14 @@ public class Worker {
     }
 
     protected void processBatchByTimer() {
+        // The poll thread and timer must not process/commit concurrently.
+        if (!batchLock.tryLock()) {
+            return;
+        }
+        if (stopping) {
+            batchLock.unlock();
+            return;
+        }
         isProcessingByTimerRan = true;
         try {
             if (manticoreBatch.processByTimer()) {
@@ -446,6 +460,38 @@ public class Worker {
             }
         } finally {
             isProcessingByTimerRan = false;
+            batchLock.unlock();
+        }
+    }
+
+    /**
+     * Stop taking new work and wait for the current poll/processing/commit.
+     * The pod's Manticore preStop hook waits on the marker, but both sides
+     * have a bounded deadline within the normal termination grace period.
+     */
+    protected void drainOnShutdown() {
+        stopping = true;
+        try {
+            if (batchLock.tryLock(20, TimeUnit.SECONDS)) {
+                try {
+                    logger.info("[Worker] Current batch finished before shutdown");
+                } finally {
+                    batchLock.unlock();
+                }
+            } else {
+                logger.warn("[Worker] Timed out waiting for current batch; uncommitted records can replay");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            shutdownScheduler();
+            // No new processing can start after stopping is set. If the
+            // budget expired, release Manticore rather than hanging deletion.
+            try {
+                Files.deleteIfExists(DRAIN_MARKER);
+            } catch (Exception e) {
+                logger.warn("[Worker] Could not signal Manticore that shutdown is complete", e);
+            }
         }
     }
 

@@ -53,6 +53,21 @@ class CurlService
     }
 
 
+    /** Delete exactly the controller version read before immutable-field migration. */
+    public function removeWithPreconditions(string $url, string $uid, string $resourceVersion): array
+    {
+        return $this->curlRequest([
+            CURLOPT_URL => $url,
+            CURLOPT_CUSTOMREQUEST => 'DELETE',
+            CURLOPT_POSTFIELDS => json_encode([
+                'apiVersion' => 'v1', 'kind' => 'DeleteOptions',
+                'propagationPolicy' => 'Orphan',
+                'preconditions' => ['uid' => $uid, 'resourceVersion' => $resourceVersion],
+            ], JSON_THROW_ON_ERROR),
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+        ]);
+    }
+
     /**
      * @param  string  $url
      * @param $file
@@ -113,9 +128,16 @@ class CurlService
 
         $defaultOptions = $options + $defaultOptions;
 
-        if (!empty($options[CURLOPT_HTTPHEADER])){
-            foreach ($defaultHeaders as $header){
-                $defaultOptions[CURLOPT_HTTPHEADER][] = $header;
+        if (!empty($options[CURLOPT_HTTPHEADER])) {
+            // An explicit content type must override the default; appending
+            // both JSON and YAML Content-Type headers is ambiguous.
+            $names = array_map(static fn($header) => strtolower(trim(explode(':', $header, 2)[0])),
+                $options[CURLOPT_HTTPHEADER]);
+            foreach ($defaultHeaders as $header) {
+                $name = strtolower(trim(explode(':', $header, 2)[0]));
+                if (!in_array($name, $names, true)) {
+                    $defaultOptions[CURLOPT_HTTPHEADER][] = $header;
+                }
             }
         }
 

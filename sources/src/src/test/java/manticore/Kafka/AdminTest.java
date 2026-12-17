@@ -166,6 +166,7 @@ class AdminTest {
 
         assertEquals(900 + 10 + 0 + 5, state.lag, "Group lag is the sum over every partition of every input topic");
         assertEquals(3, state.members);
+        assertEquals(4, state.partitions);
         assertTrue(state.stable);
     }
 

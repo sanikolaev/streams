@@ -62,6 +62,7 @@ class MasterScalerCapacityTest {
         assertEquals(20L, state.lag, "TEST SETUP: group lag");
         assertEquals(3, state.members, "TEST SETUP: group members");
         assertTrue(state.stable, "TEST SETUP: group stable");
+        assertEquals(2, state.partitions, "TEST SETUP: input partition count");
 
         WorkerConfig config = mock(WorkerConfig.class);
         when(config.getProcessedMeasureTime()).thenReturn(60000L);
@@ -94,6 +95,7 @@ class MasterScalerCapacityTest {
         assertEquals(20L, form.get("groupLag"), "TEST SETUP: lag report");
         assertEquals(3, form.get("groupMembers"), "TEST SETUP: members report");
         assertEquals(1, form.get("groupStable"), "TEST SETUP: stable report");
+        assertEquals(2, form.get("groupPartitions"), "TEST SETUP: input partition count report");
 
         // Same Kubernetes and throughput inputs as the Go review. Legacy
         // readiness only checks KafkaHandler.jar, not partition assignment.

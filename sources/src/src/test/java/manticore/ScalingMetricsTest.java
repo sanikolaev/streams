@@ -198,7 +198,7 @@ class ScalingMetricsTest {
     @Test
     void testSendMetrics_IncludesGroupState() {
         scalingMetrics.setLag(5L);
-        scalingMetrics.setGroupState(new GroupState(90000L, 3, true));
+        scalingMetrics.setGroupState(new GroupState(90000L, 3, true, 4));
 
         Map<String, Object> fields = sentFields();
 
@@ -206,6 +206,7 @@ class ScalingMetricsTest {
         assertEquals(90000L, fields.get("groupLag"));
         assertEquals(3, fields.get("groupMembers"));
         assertEquals(1, fields.get("groupStable"));
+        assertEquals(4, fields.get("groupPartitions"));
     }
 
     @Test

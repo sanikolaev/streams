@@ -145,6 +145,7 @@ class StreamsService
             }
 
             $this->errors[] = $this->kubeService->getError();
+            return false;
         }
 
         return true;
@@ -160,7 +161,7 @@ class StreamsService
             $existedResource = $existedResource['result'];
 
             if ($this->isImmutableSpecChanged($existedResource, $yaml)) {
-                return $this->recreateStatefulSet($url, $yaml);
+                return $this->recreateStatefulSet($url, $yaml, $existedResource);
             }
 
             $existedResource = array_merge($existedResource, $yaml);
@@ -211,42 +212,90 @@ class StreamsService
      * the new statefulset adopts the running pods and replaces them one by one (rolling update),
      * so the pipeline keeps working and keeps its data
      */
-    protected function recreateStatefulSet(string $url, array $yaml): bool
+    protected function recreateStatefulSet(string $url, array $yaml, array $previous): bool
     {
-        $result = $this->kubeService->remove($url.'?propagationPolicy=Orphan');
-        if ($result['status'] === CurlService::STATUS_ERROR) {
-            $this->errors[] = $this->kubeService->getError();
-
+        $collection = substr($url, 0, strrpos($url, '/'));
+        $metadata = $previous['metadata'] ?? [];
+        // Refuse to orphan a newer controller or one that was scaled since our
+        // read. Kubernetes real StatefulSets always have both identifiers.
+        if (empty($metadata['uid']) || empty($metadata['resourceVersion'])) {
+            $this->errors[] = "StatefulSet $url has no identity/resourceVersion; not recreating it";
             return false;
         }
 
-        // The garbage collector removes the orphan finalizer before the object is gone. Only a 404
-        // confirms the deletion: any other error (e.g. a temporary 500) says nothing, so check again
+        $result = $this->kubeService->removeWithPreconditions($url, $metadata['uid'], $metadata['resourceVersion']);
+        if ($result['status'] === CurlService::STATUS_ERROR) {
+            $this->errors[] = $this->kubeService->getError();
+            // A definitive client error (including precondition conflict) means
+            // we did not delete the version we read. Never restore it over a
+            // concurrent operator's intentional deletion. Transport/5xx errors
+            // are ambiguous: inspect the current controller before recovery.
+            if (!preg_match('/Status = 4\\d\\d\\b/', $result['message'] ?? '')) {
+                $this->restoreStatefulSet($url, $collection, $previous);
+            }
+            return false;
+        }
+
+        // Wait for orphan finalization; only 404 proves deletion.
         $deleted = false;
         for ($i = 0; $i < 60; $i++) {
             $result = $this->kubeService->get($url);
-            if ($result['status'] === CurlService::STATUS_ERROR
-                && strpos($result['message'] ?? '', 'Status = 404') !== false
-            ) {
+            if ($this->isMissingResource($result)) {
                 $deleted = true;
                 break;
             }
             $this->sleep(1);
         }
-        if ( ! $deleted) {
-            $this->errors[] = "Statefulset $url was not deleted in time, not creating it again";
-
+        if (!$deleted) {
+            $this->errors[] = "StatefulSet $url was not deleted in time, not creating it again";
+            $this->restoreStatefulSet($url, $collection, $previous);
             return false;
         }
 
-        $result = $this->kubeService->sendFile(substr($url, 0, strrpos($url, '/')), $this->emitYaml($yaml));
+        $result = $this->kubeService->sendFile($collection, $this->emitYaml($yaml));
         if ($result['status'] === CurlService::STATUS_ERROR) {
             $this->errors[] = $this->kubeService->getError();
-
+            $this->restoreStatefulSet($url, $collection, $previous);
             return false;
         }
 
         return true;
+    }
+
+    private function isMissingResource(array $result): bool
+    {
+        return $result['status'] === CurlService::STATUS_ERROR
+            && str_contains($result['message'] ?? '', 'Status = 404');
+    }
+
+    private function restoreStatefulSet(string $url, string $collection, array $previous): void
+    {
+        // POST a new controller with the prior spec and user metadata, never
+        // a stale server-generated identity or status.
+        unset($previous['status']);
+        foreach (['uid', 'resourceVersion', 'generation', 'creationTimestamp', 'deletionTimestamp',
+            'deletionGracePeriodSeconds', 'managedFields', 'selfLink', 'finalizers'] as $field) {
+            unset($previous['metadata'][$field]);
+        }
+        for ($attempt = 0; $attempt < 10; $attempt++) {
+            $current = $this->kubeService->get($url);
+            if ($current['status'] === CurlService::STATUS_SUCCESS
+                && empty($current['result']['metadata']['deletionTimestamp'])) {
+                // Another controller exists (including successful creation
+                // despite a transport error). Do not overwrite or delete it.
+                return;
+            }
+            if ($this->isMissingResource($current)) {
+                $restored = $this->kubeService->sendFile($collection, $this->emitYaml($previous));
+                if ($restored['status'] === CurlService::STATUS_SUCCESS) {
+                    $this->errors[] = "Restored the previous StatefulSet after failed migration: $url";
+                    return;
+                }
+            }
+            $this->sleep(1);
+        }
+
+        $this->errors[] = "FAILED to restore StatefulSet $url; pods may be orphaned. Manual recovery is required.";
     }
 
     public function removeStream(): array

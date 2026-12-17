@@ -33,6 +33,7 @@ final class ScalingDecision
      *   groupLag                lag of the whole consumer group, null if the worker didn't send it
      *   groupMembers            consumers in the group, null if unknown
      *   groupStable             the group is not rebalancing
+     *   groupPartitions         total input partitions, null if unknown
      *   docsPerSecond           processing speed of the whole pipeline
      *   threads                 desired replica count (statefulset spec.replicas)
      *   readyReplicas           ready replicas of the statefulset
@@ -44,10 +45,10 @@ final class ScalingDecision
      *                'lagProcessingTime' => float, 'groupLagProcessingTime' => float|null]
      */
     /**
-     * The data PVC to delete after the scaler took a pipeline from $from to $to replicas: the claim of
+     * The data PVC of the removed replica after the scaler took a pipeline from $from to $to replicas: the claim of
      * the removed replica, whose data goes stale as soon as the remaining ones take new writes. A kept
-     * claim stops a lone pod-0 from proving it is the only data replica, so it can't restart the cluster
-     * after a crash; a replica added later gets the data via SST. Only one step down, never pod-0.
+     * claim may require operator-assisted recovery after a crash; never delete it without exclusive
+     * control over replica changes. Only one step down, never pod-0.
      */
     public static function removedReplicaClaim(string $statefulSet, int $from, int $to): ?string
     {
@@ -110,6 +111,18 @@ final class ScalingDecision
             $result['reason'] = 'Scale down: group lag processing '.round($groupTime, 1).'s < '.self::SCALE_DOWN_LAG_TIME;
         } else {
             $result['reason'] = 'Keep replicas: group lag processing '.round($groupTime, 1).'s';
+        }
+
+        // More consumers than partitions cannot increase processing capacity.
+        // Fail closed for reports from earlier worker images that lack this field.
+        if ($result['scale'] === 'up') {
+            $partitions = (int)($in['groupPartitions'] ?? 0);
+            if ($partitions < 1 || $threads >= $partitions) {
+                $result['scale'] = null;
+                $result['reason'] = $partitions < 1
+                    ? 'Hold scale-up: input partition count unknown'
+                    : 'Hold scale-up: replica count already reaches input partition count';
+            }
         }
 
         return $result;

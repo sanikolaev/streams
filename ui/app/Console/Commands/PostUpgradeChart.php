@@ -34,11 +34,13 @@ class PostUpgradeChart extends Command
     public function handle(KubeService $curlService)
     {
         $streams = Streams::all();
+        $failed = false;
 
         foreach ($streams as $stream) {
             $process = $stream->process;
             $user    = $stream->user;
 
+            $streamService = null;
             try {
                 $values = unserialize($process->values);
 
@@ -60,7 +62,14 @@ class PostUpgradeChart extends Command
                 $streamService  = new StreamsService($curlService, $stream, $values);
                 $streamService->setProcessId($process->id);
                 $streamService->upgradeStream();
-            } catch (\Exception $e) {
+                if ($streamService->getErrors()) {
+                    $failed = true;
+                    foreach ($streamService->getErrors() as $error) {
+                        $this->error((string)$error);
+                    }
+                }
+            } catch (\Throwable $e) {
+                $failed = true;
                 $serviceErrors = [];
                 if (isset($streamService)){
                     $serviceErrors = $streamService->getErrors();
@@ -70,9 +79,13 @@ class PostUpgradeChart extends Command
             }
         }
 
+        if ($failed) {
+            $this->error("One or more stream upgrades failed");
+            return self::FAILURE;
+        }
         $this->info("Success");
 
-        return false;
+        return self::SUCCESS;
     }
 
 

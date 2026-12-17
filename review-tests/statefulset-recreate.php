@@ -26,7 +26,11 @@ final class RecreateApi extends KubeService
     public int $rejections = 0;
     private string $errorText = '';
 
-    public function __construct() { $this->controller = fixture('old-service'); }
+    public function __construct() {
+        $this->controller = fixture('old-service');
+        $this->controller['metadata'] += ['uid' => 'old-uid', 'resourceVersion' => '8', 'generation' => 2];
+        $this->controller['status'] = ['readyReplicas' => 2];
+    }
 
     public function get($url)
     {
@@ -35,10 +39,10 @@ final class RecreateApi extends KubeService
             : ['status' => self::STATUS_SUCCESS, 'result' => $this->controller];
     }
 
-    public function remove($url)
+    public function removeWithPreconditions(string $url, string $uid, string $resourceVersion): array
     {
-        if (!str_contains($url, 'propagationPolicy=Orphan')) {
-            throw new RuntimeException('TEST SETUP: expected non-cascading deletion');
+        if ($uid !== 'old-uid' || $resourceVersion !== '8') {
+            throw new RuntimeException('TEST SETUP: expected versioned non-cascading deletion');
         }
         $this->controller = null;
         return ['status' => self::STATUS_SUCCESS];
@@ -51,6 +55,9 @@ final class RecreateApi extends KubeService
             $this->rejections++;
             $this->errorText = 'Request error. Status = 422: new manifest rejected';
             return ['status' => self::STATUS_ERROR, 'message' => $this->errorText];
+        }
+        if (isset($manifest['metadata']['uid']) || isset($manifest['metadata']['resourceVersion']) || isset($manifest['status'])) {
+            throw new RuntimeException('Rollback resubmitted server-generated metadata');
         }
         $this->controller = $manifest;
         return ['status' => self::STATUS_SUCCESS];
