@@ -9,3 +9,5 @@ Test-only branch based on `f3dced78c48ba071ac85443805cdbfd2e8f68753`. No impleme
 - **review-drain-on-pod-delete.sh**: creates a fresh pod from the tested cluster's pipeline containers, with separate Kafka topics, real Manticore/Go worker images and original Manticore lifecycle hooks. A native sidecar delays the second CALL PQ by 10s. After a passing first-batch control, deletes the pod during the second query, then checks durable input and output offsets, with no replacement worker to hide replay. Run only in the disposable CI environment.
 
 CI keeps the failing review jobs independent of image builds and existing baseline tests. A red check must contain its `REGRESSION:` marker; a setup failure (missing prerequisites, API fixture timeout, etc.) is not a reproduction.
+
+The review checks are intentionally red on the affected revision. Inspect the individual job logs (and the drain step in the Kubernetes integration job) rather than treating the overall status as proof of every regression.
