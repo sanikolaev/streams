@@ -167,9 +167,9 @@ spec:
         operations: ["UPDATE"]
         resources: ["statefulsets", "statefulsets/scale"]
   validations:
-    - expression: "request.subResource != 'scale'"
+    - expression: "!has(request.subResource) || request.subResource != 'scale'"
       message: "experiment: scale subresource disabled"
-    - expression: "request.subResource == 'scale' || !has(oldObject.metadata.annotations) || !('streams.test/cleanup-lock' in oldObject.metadata.annotations) || object.spec.replicas == oldObject.spec.replicas"
+    - expression: "(has(request.subResource) && request.subResource == 'scale') || !has(oldObject.metadata.annotations) || !('streams.test/cleanup-lock' in oldObject.metadata.annotations) || object.spec.replicas == oldObject.spec.replicas"
       message: "experiment: replicas frozen while cleanup lock exists"
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -184,6 +184,7 @@ scale_gate_active() { denied 'experiment: scale subresource disabled' k scale st
 wait_for "scale admission installed" 60 scale_gate_active
 k patch sts retention --type=merge -p '{"spec":{"replicas":1}}'
 wait_for "retained pod gone" 90 absent pod retention-1
+wait_for "controller observed retained scale-down" 60 observed
 snapshot=$(k get sts retention -o json)
 rv=$(jq -r '.metadata.resourceVersion' <<< "$snapshot")
 lock_patch=$(jq -nc --arg rv "$rv" '[{"op":"test","path":"/metadata/resourceVersion","value":$rv},{"op":"add","path":"/metadata/annotations/streams.test~1cleanup-lock","value":"proof"}]')
