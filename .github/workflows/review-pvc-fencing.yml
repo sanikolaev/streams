@@ -1,0 +1,24 @@
+name: PVC cleanup fencing experiment
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/review-pvc-fencing.yml'
+      - '.github/scripts/k8s/review-pvc-fencing.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  review-pvc-fencing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TIMEOUT_SECONDS: 300
+      K3S_VERSION: v1.32.5+k3s1
+      K3S_BINARY_SHA256: 9624ef0534b1be432b4ce8dd94dcd7241ed02451d970a4d38943baccf5c60dce
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d
+      - run: bash .github/scripts/k8s/install-k3s.sh
+      - run: bash .github/scripts/k8s/review-pvc-fencing.sh
