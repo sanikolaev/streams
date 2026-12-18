@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # A separate Manticore-only fixture: no Kafka/scaler, no production pipeline changes.
-mode=${1:?Specify single, last or singleton}
+mode=${1:?Specify single, last, singleton, native-healthy or native-unsafe}
 case "$mode" in
   single) fixture=replica-recovery-single; pipeline=recoverysingle ;;
   last) fixture=replica-recovery-last; pipeline=recoverylast ;;
   singleton) fixture=replica-recovery-singleton; pipeline=recoverysingleton ;;
+  native-healthy) fixture=replica-retention-native-healthy; pipeline=nativehealthy ;;
+  native-unsafe) fixture=replica-retention-native-unsafe; pipeline=nativeunsafe ;;
   *) echo "Unknown recovery scenario: $mode" >&2; exit 2 ;;
 esac
 cluster=${pipeline}_cluster
@@ -75,6 +77,9 @@ k get statefulset "$PIPELINE" -o json | jq --arg name "$fixture" --arg namespace
                     else . end)] |
       .volumeClaimTemplates |= map(.metadata = {name: .metadata.name, labels: {"recovery-fixture": $name}} | del(.status)))
   }' | k apply -f -
+if [[ $mode == native-* ]]; then
+  k patch statefulset "$fixture" --type=merge -p '{"spec":{"persistentVolumeClaimRetentionPolicy":{"whenDeleted":"Retain","whenScaled":"Delete"}}}'
+fi
 k rollout status "statefulset/$fixture" --timeout=360s
 if [[ $mode == singleton ]]; then
   # A genuinely single-replica deployment should still recover automatically
@@ -101,6 +106,46 @@ if [[ $mode == singleton ]]; then
 fi
 for ordinal in 0 1 2; do wait_cluster "$ordinal" 3; done
 
+native_scale_to_one() {
+  local ordinal end
+  k scale "statefulset/$fixture" --replicas=1
+  for ordinal in 1 2; do
+    end=$((SECONDS + 180))
+    until [[ -z $(k get pod "$fixture-$ordinal" --ignore-not-found -o name) && -z $(k get pvc "data-$fixture-$ordinal" --ignore-not-found -o name) ]]; do
+      (( SECONDS < end )) || { echo "native scale-down did not remove ordinal $ordinal" >&2; exit 1; }
+      sleep 2
+    done
+  done
+}
+
+bootstrap_singleton() {
+  local output
+  output=$(node 0 timeout -k 5s 90s /usr/bin/php /etc/manticoresearch/replica.php 2>&1) || { printf '%s\n' "$output"; exit 1; }
+  printf '%s\n' "$output"
+  grep -Fq 'The only data replica of the cluster: start the cluster from local data (safe_to_bootstrap: 1)' <<< "$output"
+  wait_cluster 0 1
+}
+
+if [[ $mode == native-healthy ]]; then
+  original=$(k get pvc "data-$fixture-0" -o jsonpath='{.metadata.uid}')
+  sql 0 "INSERT INTO $cluster:pq (id, query, filters, tags) VALUES ($rule_id, 'nativehealthy', '', '')"
+  for ordinal in 0 1 2; do sql "$ordinal" "SELECT id FROM pq WHERE id = $rule_id" | grep -qw "$rule_id"; done
+  native_scale_to_one
+  wait_cluster 0 1
+  test "$(k get pvc "data-$fixture-0" -o jsonpath='{.metadata.uid}')" = "$original"
+  sql 0 "SELECT id FROM pq WHERE id = $rule_id" | grep -qw "$rule_id"
+  node 0 supervisorctl stop quorum_recover
+  node 0 supervisorctl stop searchd
+  node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*1[[:space:]]*$' /var/lib/manticore/grastate.dat
+  node 0 sed -i -E 's/^safe_to_bootstrap:[[:space:]]*1[[:space:]]*$/safe_to_bootstrap: 0/' /var/lib/manticore/grastate.dat
+  node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*0[[:space:]]*$' /var/lib/manticore/grastate.dat
+  k wait --for=condition=Ready=false "pod/$fixture-0" --timeout=90s
+  bootstrap_singleton
+  sql 0 "SELECT id FROM pq WHERE id = $rule_id" | grep -qw "$rule_id"
+  echo 'PASS (native-healthy): 3->1 deleted only excess PVCs, then singleton recovered its rule automatically'
+  exit 0
+fi
+
 # Stop only pod-0's searchd; keep its local data and leave two healthy peers.
 node 0 supervisorctl stop quorum_recover
 node 0 supervisorctl stop searchd
@@ -125,6 +170,21 @@ done
 node 0 grep -Eq '^safe_to_bootstrap:[[:space:]]*0[[:space:]]*$' /var/lib/manticore/grastate.dat
 node 2 grep -Eq '^safe_to_bootstrap:[[:space:]]*1[[:space:]]*$' /var/lib/manticore/grastate.dat
 echo 'All searchd processes stopped; pod-0 is stale and pod-2 is safe to bootstrap'
+
+if [[ $mode == native-unsafe ]]; then
+  # The setup proved pod-0 is stale, pod-2 holds the newest data and is the
+  # safe bootstrap node. Native retention does not know about Galera state.
+  original=$(k get pvc "data-$fixture-0" -o jsonpath='{.metadata.uid}')
+  native_scale_to_one
+  test "$(k get pvc "data-$fixture-0" -o jsonpath='{.metadata.uid}')" = "$original"
+  bootstrap_singleton
+  rows=$(sql 0 "SELECT id FROM pq WHERE id = $rule_id")
+  if grep -qw "$rule_id" <<< "$rows"; then
+    echo 'UNEXPECTED: older ordinal somehow has the newer rule' >&2; exit 1
+  fi
+  echo 'CONFIRMED DATA LOSS (native-unsafe): last safe ordinal PVC was deleted; stale ordinal 0 became primary without the newer rule'
+  exit 0
+fi
 
 if [[ $mode == last ]]; then
   # Exercise the actual startup path of a non-zero ordinal without a manual
