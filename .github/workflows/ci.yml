@@ -16,6 +16,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  review-native-pvc-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TIMEOUT_SECONDS: 300
+      K3S_VERSION: v1.32.5+k3s1
+      K3S_BINARY_SHA256: 9624ef0534b1be432b4ce8dd94dcd7241ed02451d970a4d38943baccf5c60dce
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d
+      - name: Install K3s
+        run: bash .github/scripts/k8s/install-k3s.sh
+      - name: Exercise native PVC lifecycle and destructive negative controls in a disposable namespace
+        run: bash .github/scripts/k8s/review-native-pvc-policy.sh
+
   worker-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -300,6 +315,12 @@ jobs:
         id: kafka_processing
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
         run: bash .github/scripts/k8s/verify-kafka-processing.sh
+      - name: Native PVC policy - healthy scale-down and crash recovery
+        if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
+        run: bash .github/scripts/k8s/verify-retained-replica-data.sh native-healthy
+      - name: Native PVC policy - demonstrate loss of the newest data in unhealthy scale-down
+        if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
+        run: bash .github/scripts/k8s/verify-retained-replica-data.sh native-unsafe
       - name: Verify client Service excludes NotReady pods
         id: pipeline_readiness
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
