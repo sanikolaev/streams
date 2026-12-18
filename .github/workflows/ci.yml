@@ -315,6 +315,12 @@ jobs:
         id: kafka_processing
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
         run: bash .github/scripts/k8s/verify-kafka-processing.sh
+      - name: Native PVC policy - healthy scale-down and crash recovery
+        if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
+        run: bash .github/scripts/k8s/verify-retained-replica-data.sh native-healthy
+      - name: Native PVC policy - demonstrate loss of the newest data in unhealthy scale-down
+        if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
+        run: bash .github/scripts/k8s/verify-retained-replica-data.sh native-unsafe
       - name: Verify client Service excludes NotReady pods
         id: pipeline_readiness
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
@@ -337,12 +343,6 @@ jobs:
       - name: Verify automatic recovery of a true singleton with only one data PVC
         if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
         run: bash .github/scripts/k8s/verify-retained-replica-data.sh singleton
-      - name: Native PVC policy - healthy scale-down and crash recovery
-        if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
-        run: bash .github/scripts/k8s/verify-retained-replica-data.sh native-healthy
-      - name: Native PVC policy - demonstrate loss of the newest data in unhealthy scale-down
-        if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
-        run: bash .github/scripts/k8s/verify-retained-replica-data.sh native-unsafe
       - name: Review control - drain an in-flight batch on Java master pod deletion
         if: ${{ !cancelled() && steps.kafka_processing.outcome == 'success' }}
         run: bash .github/scripts/k8s/review-drain-on-pod-delete.sh

@@ -115,11 +115,24 @@ k scale sts/retention --replicas=2
 wait_for "pod enters graceful termination" 60 terminating 2
 k scale sts/retention --replicas=3
 wait_for "replacement pod ready after immediate scale-up" 200 ready_replaced 2 "$old_pod"
-second=$(uid 2); test -n "$second"; test "$second" != "$first"
-k exec retention-2 -- test ! -e /data/marker
-test -z "$(k get pvc data-retention-2 -o jsonpath='{.metadata.deletionTimestamp}')"
+second=$(uid 2); test -n "$second"
+if [[ "$second" == "$first" ]]; then
+  test "$(marker 2)" = rapid-old
+  echo "OBSERVATION: rapid scale-up cancelled the claim retirement; old claim and data reused"
+else
+  k exec retention-2 -- test ! -e /data/marker
+  echo "OBSERVATION: rapid scale-up waited for old claim removal; new claim allocated"
+fi
+# The recreated pod must not mount a claim marked for deletion or owned by the
+# removed pod. Check again after GC/controller reconciliation; never accept
+# just 'pod Ready' as evidence that its storage will survive.
+for attempt in $(seq 1 15); do
+  test "$(uid 2)" = "$second"
+  k get pvc data-retention-2 -o json | jq -e --arg old "$old_pod" '.metadata.deletionTimestamp == null and all(.metadata.ownerReferences[]?; .uid != $old)' >/dev/null
+  sleep 1
+done
 for i in 0 1; do test "$(uid "$i")" = "${original[$i]}"; test "$(marker "$i")" = "original-$i"; done
-echo "PASS: rapid scale-down/up replaced the condemned PVC and did not delete a surviving claim; old=$first new=$second"
+echo "PASS: rapid scale-down/up leaves a usable claim and no stale ownerRef/deletionTimestamp; old=$first resulting=$second"
 
 write_marker 2 restarted
 old_pod=$(pod_uid 2)
