@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '.github/scripts/checkpoint/verify-write-fence-primitives.py'
+      - '.github/scripts/checkpoint/verify-optimistic-postscale.py'
       - '.github/workflows/review-checkpoint-write-fence.yml'
   workflow_dispatch:
 
@@ -35,9 +36,15 @@ jobs:
         env:
           CHECKPOINT_FENCE_EVIDENCE: ${{ runner.temp }}/native-fence.json
         run: python3 .github/scripts/checkpoint/verify-write-fence-primitives.py
+      - name: Try post-scale-down checkpoint without a global writer fence
+        env:
+          OPTIMISTIC_EVIDENCE: ${{ runner.temp }}/optimistic-postscale.json
+        run: python3 .github/scripts/checkpoint/verify-optimistic-postscale.py
       - uses: actions/upload-artifact@v6
         if: success()
         with:
           name: native-fence-evidence
-          path: ${{ runner.temp }}/native-fence.json
+          path: |
+            ${{ runner.temp }}/native-fence.json
+            ${{ runner.temp }}/optimistic-postscale.json
           if-no-files-found: error
