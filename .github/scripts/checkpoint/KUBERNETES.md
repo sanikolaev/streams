@@ -37,13 +37,19 @@ Manticore PQ metadata fix artifact from successful run 50424634348.
    retired claims with UID and resourceVersion preconditions.
 7. SIGKILL the cleanup subprocess before deletion and after one deletion.
    The durable marker and epoch survive. No unexpected claims may disappear.
-   Resume idempotently and verify exactly the retired PVCs are absent.
+   Simulate a disconnected coordinator after the first deletion, and require
+   it to fail closed without further deleting claims or releasing the fence.
+   Resume idempotently and verify exactly the retired PVCs, their PV objects,
+   and the local-path storage directories are gone. Keep CALL PQ running on
+   ordinal 0 during recertification, scale-down, and automatic cleanup.
 8. Cold stop and start ordinal 0 using the same PVC and a verified Galera
    safe-to-bootstrap flag (never edit grastate.dat). Verify same GTID/data.
    Then crash the singleton, stop it, quarantine the active files and restore
    the verified snapshot on that same PVC with no old cluster membership.
    Recreate the cluster in this isolated recovery scenario, unlock scale,
    and scale to three. Verify new peer PVC UIDs and complete data on all nodes.
+   Write new records and rules on ordinal 2 and verify all replicas, including
+   the percolate result, to demonstrate normal service resumes.
 
 ## Limitations and deployment conditions
 

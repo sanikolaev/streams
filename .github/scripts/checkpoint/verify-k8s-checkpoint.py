@@ -178,20 +178,26 @@ def assert_claims(original, present):
             require(claim is None, f"Claim {name} is still present")
 
 
-def source_path():
-    claim = obj("pvc", CLAIMS[0])
+def volume_path(name):
+    require(name in CLAIMS, "Unexpected claim name")
+    claim = obj("pvc", name)
     require(claim and claim["status"]["phase"] == "Bound", "Source PVC is not bound")
     pv = json.loads(k("get", "pv", claim["spec"]["volumeName"], "-o", "json",
                       namespace=False).stdout)
     ref = pv["spec"]["claimRef"]
     require((ref["namespace"], ref["name"], ref["uid"]) ==
-            (NS, CLAIMS[0], meta(claim, "uid")), "PV is not the fixture's source PVC")
+            (NS, name, meta(claim, "uid")), "PV is not the fixture PVC")
     path = Path((pv["spec"].get("hostPath") or pv["spec"].get("local") or {})["path"]).resolve()
     require(path.is_relative_to(STORAGE_ROOT) and path != STORAGE_ROOT and path.is_dir(),
             f"Not a local-path directory of this K3s fixture: {path}")
     # The namespace and claim name are part of the local-path provisioner directory.
-    require(NS in path.name and CLAIMS[0] in path.name, "Unexpected local-path volume name")
-    return path
+    require(NS in path.name and name in path.name, "Unexpected local-path volume name")
+    require(pv["spec"]["persistentVolumeReclaimPolicy"] == "Delete", "Unexpected PV reclaim policy")
+    return meta(pv, "name"), path
+
+
+def source_path():
+    return volume_path(CLAIMS[0])[1]
 
 
 def current_gtid(ip, size):
@@ -325,9 +331,9 @@ def controller(epoch, stage):
     require(all(absent("pvc", claim) for claim in CLAIMS[1:]), "Cleanup incomplete")
 
 
-def child(epoch, stage, expected=0, reason=None):
+def child(epoch, stage, expected=0, reason=None, env=None):
     result = subprocess.run([sys.executable, __file__, "--controller", stage, "--epoch", epoch],
-                            text=True, capture_output=True, timeout=360)
+                            text=True, capture_output=True, timeout=360, env=env)
     print(result.stdout, end="", flush=True)
     require(result.returncode == expected and (reason is None or reason in result.stderr),
             f"Controller {stage}: expected {expected}/{reason}; got {result.returncode}: {result.stderr}")
@@ -561,6 +567,7 @@ def main():
     scale_external(3)
     ips = wait_all()
     assert_claims(claims, CLAIMS)
+    volumes = {name: volume_path(name) for name in CLAIMS}
     passed("concurrent scale-down invalidates stale lock acquisition without PVC deletion")
 
     source = source_path()
@@ -594,6 +601,8 @@ def main():
                json.dumps({"metadata": {"annotations": {LOCK: None}}, "spec": {"replicas": 3}}),
                actor="scaler", check=False), "checkpoint: cleanup epoch held")
         deny(k("delete", "pvc", CLAIMS[1], "--dry-run=server", check=False, actor="cleanup"),
+             "checkpoint: PVC deletion not approved")
+        deny(k("delete", "pvc", CLAIMS[0], "--dry-run=server", check=False, actor="cleanup"),
              "checkpoint: PVC deletion not approved")
         deny(k("patch", "pvc", CLAIMS[1], "--type=merge", "-p",
                json.dumps({"metadata": {"annotations": {APPROVAL: claims[CLAIMS[1]]}}}),
@@ -657,6 +666,12 @@ def main():
         # Re-certify under the same exclusive fence, with a different epoch.
         epoch = uuid.uuid4().hex
         patch_sts(epoch_patch(epoch, sts()))
+        initial_reads = reads
+        reads = []
+        stop_reads.clear()
+        reader = threading.Thread(target=continuous_queries, daemon=True)
+        reader.start()
+        wait_for(lambda: len(reads) >= 3, "queries during recertification and cleanup", 10)
         proof = certify(epoch, ips, expected, claims, fd)
 
         scale_locked(1, epoch)
@@ -676,10 +691,35 @@ def main():
         require(lock_epoch() == epoch, "Scale fence lost on controller crash")
         deny(scale_external(3, check=False), "checkpoint: cleanup epoch held")
         passed("cleanup process killed after one deletion; concurrent scale-up is denied")
+
+        # Simulate the coordinator losing API connectivity during recovery.
+        # Do not stop the real API server or disable admission.
+        with tempfile.TemporaryDirectory(prefix="checkpoint-no-api-") as temp:
+            config = Path(temp) / "kubeconfig"
+            config.write_text(json.dumps({"apiVersion": "v1", "kind": "Config",
+                "clusters": [{"name": "unreachable", "cluster": {"server": "https://127.0.0.1:1",
+                              "insecure-skip-tls-verify": True}}],
+                "contexts": [{"name": "unreachable", "context": {"cluster": "unreachable", "user": "none"}}],
+                "current-context": "unreachable", "users": [{"name": "none", "user": {}}]}))
+            child(epoch, "resume", expected=1, reason="connection refused",
+                  env=dict(os.environ, KUBECONFIG=str(config)))
+        assert_claims(claims, [CLAIMS[0], CLAIMS[2]])
+        require(lock_epoch() == epoch, "Lost fence during coordinator API outage")
+        passed("coordinator API outage fails closed and preserves remaining retired claim")
+
         child(epoch, "resume")
         assert_claims(claims, [CLAIMS[0]])
         require(logical_state(ips[0]) == expected, "Source data changed during cleanup")
-        passed("coordinator resumes idempotently and automatically deletes only retired PVCs")
+        for name in CLAIMS[1:]:
+            pv, directory = volumes[name]
+            wait_absent("pv", pv)
+            wait_for(lambda: not directory.exists(), f"retired local-path volume {name} removed", 120)
+        require(volumes[CLAIMS[0]][1].is_dir(), "Source volume was removed")
+        passed("coordinator resumes idempotently and automatically deletes only retired PVCs, PVs and local-path data")
+        stop_reads.set()
+        reader.join(timeout=35)
+        require(not reader.is_alive() and not read_errors and len(reads) >= 3, f"Reader failures during cleanup: {read_errors}")
+        passed("CALL PQ continued during recertification, scale-down and PVC deletion")
 
         # Cold restart on unchanged ordinal-0 PVC, using Galera's explicit
         # safe-to-bootstrap flag. Never overwrite grastate.dat in this test.
@@ -708,6 +748,10 @@ def main():
         # the same retained PVC, and create a new cluster in this controlled test.
         crash_source()
         scale_locked(0, epoch)
+        # OrderedReady can block scale-down of an unhealthy pod. After the
+        # desired count is atomically set to zero under the fence, a normal
+        # pod deletion is safe; the controller cannot recreate it.
+        k("delete", "pod", PODS[0], "--ignore-not-found", "--wait=true", timeout=120)
         wait_absent("pod", PODS[0])
         assert_claims(claims, [CLAIMS[0]])
         snapshot = marker_dir(epoch) / "snapshot"
@@ -743,8 +787,20 @@ def main():
         require(meta(obj("pvc", CLAIMS[0]), "uid") == claims[CLAIMS[0]] and all(
             meta(obj("pvc", c), "uid") != claims[c] for c in CLAIMS[1:]), "Incorrect PVC identities after scale-up")
         passed("normal scale-up after unlock creates new PVCs and replicates all restored data")
+        sql(ips[2], "INSERT INTO checkpoint:pq(id,query,tags) VALUES (4,'delta','post-recovery')")
+        sql(ips[2], "INSERT INTO checkpoint:tests(id,body,score,label) VALUES (4,'delta',40,'post-recovery')")
+        wait_for(lambda: same_gtid(ips), "post-recovery writes synchronized")
+        updated = logical_state(ips[2])
+        require([int(r["id"]) for r in updated["pq"]] == [1, 3, 4] and
+                [int(r["id"]) for r in updated["tests"]] == [1, 3, 4] and
+                all(logical_state(ip) == updated and
+                    [int(r["id"]) for r in rows(ip, "CALL PQ('pq','delta',0 AS docs_json)")] == [4]
+                    for ip in ips), "Post-recovery writes did not replicate")
+        passed("new writes on ordinal 2 are accepted, replicated and searchable after recovery")
         evidence = {"checks": EVIDENCE, "checkpoint_gtid": proof["gtid"], "manifest": proof["manifest"],
-                    "reads_completed": len(reads), "max_read_gap_seconds": max(b-a for a,b in zip(reads, reads[1:])),
+                    "reads_completed": len(initial_reads) + len(reads),
+                    "reads_during_recertification_and_cleanup": len(reads),
+                    "max_read_gap_seconds": max(b-a for session in (initial_reads, reads) for a,b in zip(session, session[1:])),
                     "denied_concurrent_scale_attempts": len(attempts),
                     "source_pvc_uid": claims[CLAIMS[0]], "retired_pvc_uids": {c: claims[c] for c in CLAIMS[1:]},
                     "scope": "single-node K3s local-path; controlled writer; process crashes; fixture coordinator"}
