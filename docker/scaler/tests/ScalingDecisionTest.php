@@ -148,6 +148,19 @@ final class ScalingDecisionTest extends TestCase
         ]))['scale']);
     }
 
+    public function testCheckpointLockHoldsBothScaleDirections(): void
+    {
+        foreach ([0, 90000] as $lag) {
+            $decision = ScalingDecision::decide($this->report([
+                'checkpointLocked' => true, 'ownLag' => $lag, 'groupLag' => $lag,
+            ]));
+            $this->assertNull($decision['scale']);
+            $this->assertNull($decision['batch']);
+            $this->assertStringContainsString('checkpoint', $decision['reason']);
+        }
+        $this->assertSame('down', ScalingDecision::decide($this->report())['scale']);
+    }
+
     public function testRemovedReplicaClaim(): void
     {
         $this->assertSame('data-ms-m585-pipeline-1', ScalingDecision::removedReplicaClaim('ms-m585-pipeline', 2, 1));

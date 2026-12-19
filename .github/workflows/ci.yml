@@ -164,6 +164,8 @@ jobs:
               - '.github/docker-compose/laravel-tests.yml'
               - 'dev-environment/k8s_tests/**'
               - '.github/workflows/ci.yml'
+              - 'backup/checkpoint-topology.py'
+              - '.github/scripts/k8s/verify-checkpoint-topology.py'
 
   laravel-tests:
     needs: [image-build, ui-image-build, changes]
@@ -300,6 +302,9 @@ jobs:
         id: kafka_processing
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
         run: bash .github/scripts/k8s/verify-kafka-processing.sh
+      - name: Verify checkpoint topology guard on the actual Streams pipeline
+        if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
+        run: python3 .github/scripts/k8s/verify-checkpoint-topology.py
       - name: Verify client Service excludes NotReady pods
         id: pipeline_readiness
         if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'

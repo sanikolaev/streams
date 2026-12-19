@@ -10,6 +10,8 @@
  */
 final class ScalingDecision
 {
+    const CHECKPOINT_EPOCH_ANNOTATION = 'manticoresearch.com/checkpoint-epoch';
+
     /* Scale up when the group needs more than this many seconds to drain its lag */
     const SCALE_UP_LAG_TIME = 10;
     /* Scale down only when the group drains its lag faster than this (hysteresis) */
@@ -136,6 +138,9 @@ final class ScalingDecision
      */
     private static function holdReason(array $in): ?string
     {
+        if (!empty($in['checkpointLocked'])) {
+            return 'checkpoint topology lock is held';
+        }
         if ( ! isset($in['groupLag']) || $in['groupLag'] === null) {
             return 'no group lag in the report';
         }

@@ -461,3 +461,9 @@ nodeSelector: {}
 tolerations: []
 
 affinity: {}
+
+# Experimental topology-only safeguard. Does not fence SQL writes or authorize PVC deletion.
+# Use explicit stream IDs so unrelated pipelines and normal installations are unaffected.
+checkpointGuard:
+  enabled: false
+  pipelineIds: []
