@@ -94,7 +94,7 @@ searchd {
   listen = $ip:9312
   listen = $ip:9315-9325:replication
   data_dir = /var/lib/manticore
-  log = /dev/stdout
+  log = /tmp/searchd.log
   pid_file = /tmp/searchd.pid
   binlog_flush = 1
   rt_flush_period = 3600
@@ -136,8 +136,8 @@ def equal_gtid(nodes):
 
 def logical_state(ip):
     return {
-        "pq": rows(ip, "SELECT id,query,tags,filters FROM pq ORDER BY id LIMIT 1000"),
-        "tests": rows(ip, "SELECT id,body,score,label FROM tests ORDER BY id LIMIT 1000"),
+        "pq": rows(ip, "SELECT id,query,tags,filters FROM pq ORDER BY id ASC LIMIT 1000"),
+        "tests": rows(ip, "SELECT id,body,score,label FROM tests ORDER BY id ASC LIMIT 1000"),
         "pq_schema": rows(ip, "DESCRIBE pq"),
         "tests_schema": rows(ip, "DESCRIBE tests"),
         "matches_alpha": rows(ip, "CALL PQ('pq','alpha',0 AS docs_json)"),
@@ -360,6 +360,7 @@ if __name__ == "__main__":
     except Exception:
         for name in NAMES:
             docker("logs", "--tail", "150", name, check=False)
+            docker("exec", name, "tail", "-n", "150", "/tmp/searchd.log", check=False)
         raise
     finally:
         for name in reversed(NAMES):
