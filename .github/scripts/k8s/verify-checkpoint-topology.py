@@ -201,7 +201,7 @@ def main():
                         return False
                 wait(health, "Scaler port-forward not ready")
                 before = k("exec", PIPELINE + "-0", "-c", manticore["name"], "--",
-                           "sh", "-ec", 'mysql -h0 -P"$MANTICORE_PORT" -N -e "SELECT count(*) FROM pq"').stdout
+                           "sh", "-ec", 'mysql -h0 -P"$MANTICORE_PORT" --skip-table --batch --raw --skip-column-names -e "SELECT count(*) FROM pq"').stdout
                 assert before.strip().isdigit(), before
                 for lag in (0, 1_000_000):
                     params = urllib.parse.urlencode({
@@ -216,7 +216,7 @@ def main():
                     assert "threads" not in report, report
                     hold(epoch)
                 after = k("exec", PIPELINE + "-0", "-c", manticore["name"], "--",
-                          "sh", "-ec", 'mysql -h0 -P"$MANTICORE_PORT" -N -e "SELECT count(*) FROM pq"').stdout
+                          "sh", "-ec", 'mysql -h0 -P"$MANTICORE_PORT" --skip-table --batch --raw --skip-column-names -e "SELECT count(*) FROM pq"').stdout
                 assert before == after, (before, after)
                 assert sts()["spec"]["replicas"] == replicas
                 print("PASS: actual scaler held both scale directions; actual Manticore still answered SELECT", flush=True)
