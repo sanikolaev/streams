@@ -1,0 +1,187 @@
+{{- if .Values.checkpointGuard.enabled }}
+{{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.GitVersion) }}
+{{- fail "checkpointGuard requires Kubernetes 1.30+ (ValidatingAdmissionPolicy v1)" }}
+{{- end }}
+{{- if not .Values.checkpointGuard.pipelineIds }}
+{{- fail "checkpointGuard requires explicit pipelineIds" }}
+{{- end }}
+{{- $names := list }}
+{{- $claimPrefixes := list }}
+{{- $services := list }}
+{{- range .Values.checkpointGuard.pipelineIds }}
+{{- $id := toString . }}
+{{- if not (regexMatch "^[1-9][0-9]*$" $id) }}
+{{- fail "checkpointGuard pipelineIds must be positive integer stream IDs" }}
+{{- end }}
+{{- $name := printf "%s-m%s-pipeline" $.Release.Name $id }}
+{{- $names = append $names $name }}
+{{- $claimPrefixes = append $claimPrefixes (printf "data-%s-" $name) }}
+{{- $services = append $services (printf "m%s-pipeline" $id) }}
+{{- $services = append $services (printf "m%s-pipeline-replication" $id) }}
+{{- end }}
+{{- $key := printf "streams-checkpoint-%s" (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 16) }}
+{{- $group := printf "streams-checkpoint-operators:%s:%s" .Release.Namespace .Release.Name }}
+{{- $epoch := "manticoresearch.com/checkpoint-epoch" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $key }}
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    resourceNames: {{ $names | uniq | toJson }}
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $key }}
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $key }}
+subjects:
+  - kind: Group
+    apiGroup: rbac.authorization.k8s.io
+    name: {{ $group | quote }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $key }}-topology
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["statefulsets"]
+        scope: Namespaced
+  matchConditions:
+    - name: selected-pipelines
+      expression: >-
+        request.namespace == {{ .Release.Namespace | toJson }} &&
+        (request.operation == 'CREATE' ? object.metadata.name : oldObject.metadata.name) in {{ $names | uniq | toJson }}
+  variables:
+    - name: operator
+      expression: {{ printf "request.userInfo.groups.exists(g, g == %s)" ($group | toJson) | quote }}
+    - name: oldLocked
+      expression: >-
+        request.operation != 'CREATE' && has(oldObject.metadata.annotations) &&
+        {{ $epoch | toJson }} in oldObject.metadata.annotations
+    - name: newLocked
+      expression: >-
+        request.operation != 'DELETE' && has(object.metadata.annotations) &&
+        {{ $epoch | toJson }} in object.metadata.annotations
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' || !variables.newLocked
+      message: "checkpoint epoch cannot be set on StatefulSet creation"
+    - expression: >-
+        request.operation != 'DELETE'
+      message: "checkpoint guard: StatefulSet deletion denied while guard is enabled"
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (!variables.oldLocked && !variables.newLocked) ||
+        (variables.operator && object.spec == oldObject.spec &&
+         (variables.oldLocked != variables.newLocked ||
+          (variables.oldLocked && variables.newLocked &&
+           object.metadata.annotations[{{ $epoch | toJson }}] ==
+           oldObject.metadata.annotations[{{ $epoch | toJson }}])))
+      message: "checkpoint topology lock: StatefulSet update denied"
+    - expression: >-
+        !variables.newLocked ||
+        object.metadata.annotations[{{ $epoch | toJson }}].matches('^[0-9a-f]{32}$')
+      message: "checkpoint epoch must be a 32-character lowercase hexadecimal ID"
+    - expression: >-
+        request.operation == 'DELETE' ||
+        !has(object.spec.persistentVolumeClaimRetentionPolicy) ||
+        ((!has(object.spec.persistentVolumeClaimRetentionPolicy.whenScaled) ||
+          object.spec.persistentVolumeClaimRetentionPolicy.whenScaled == 'Retain') &&
+         (!has(object.spec.persistentVolumeClaimRetentionPolicy.whenDeleted) ||
+          object.spec.persistentVolumeClaimRetentionPolicy.whenDeleted == 'Retain'))
+      message: "checkpoint guard requires Retain for StatefulSet PVCs"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $key }}-scale
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["statefulsets/scale"]
+        scope: Namespaced
+  matchConditions:
+    - name: selected-pipelines
+      expression: >-
+        request.namespace == {{ .Release.Namespace | toJson }} &&
+        request.name in {{ $names | uniq | toJson }}
+  validations:
+    # A Scale object does not carry the StatefulSet's checkpoint annotation.
+    # Use a CAS patch on the full StatefulSet instead, even outside a checkpoint.
+    - expression: "false"
+      message: "checkpoint guard: use full StatefulSet CAS patch instead of /scale"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $key }}-pvc
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["persistentvolumeclaims"]
+        scope: Namespaced
+  matchConditions:
+    - name: selected-claims
+      expression: >-
+        request.namespace == {{ .Release.Namespace | toJson }} &&
+        {{ $claimPrefixes | uniq | toJson }}.exists(p, oldObject.metadata.name.startsWith(p))
+  validations:
+    # Phase 1 deliberately has no deletion identity or bypass. The next phase
+    # needs a separately verified checkpoint and UID-specific authorization.
+    - expression: "false"
+      message: "checkpoint guard: PVC deletion is disabled until verified cleanup is implemented"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $key }}-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["services"]
+        scope: Namespaced
+  matchConditions:
+    - name: selected-services
+      expression: >-
+        request.namespace == {{ .Release.Namespace | toJson }} &&
+        oldObject.metadata.name in {{ $services | uniq | toJson }}
+  validations:
+    - expression: "false"
+      message: "checkpoint guard: pipeline Service deletion denied"
+{{- range $suffix := list "topology" "scale" "pvc" "services" }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $key }}-{{ $suffix }}
+spec:
+  policyName: {{ $key }}-{{ $suffix }}
+  validationActions: [Deny]
+{{- end }}
+{{- end }}

@@ -34,6 +34,13 @@ class ChartDelete extends Command
      */
     public function handle(KubeService $curlService)
     {
+        // Do not partially uninstall a release whose admission policy protects
+        // selected pipelines and claims. Release/check the epochs and explicitly
+        // disable the guard before uninstalling.
+        if (filter_var(getenv('CHECKPOINT_GUARD_ENABLED'), FILTER_VALIDATE_BOOLEAN)) {
+            $this->error("Checkpoint guard enabled; verify and release all epochs, then disable the guard before uninstalling.");
+            return 1;
+        }
         $streams = Streams::all();
 
         foreach ($streams as $stream) {

@@ -326,4 +326,36 @@ env:
         // Verify the substitution
         $this->assertTrue(strpos($result, 'value: "240"') !== false);
     }
+
+    public function testRejectedStatefulSetDeletionLeavesServicesAndClaimsAlone(): void
+    {
+        $resource = static function (string $name): array {
+            return ['status' => 'success', 'result' => ['items' => [[
+                'metadata' => ['name' => $name, 'labels' => ['streamID' => '1']],
+            ]]]];
+        };
+        foreach (['statefulsets' => 'pipeline', 'deployments' => 'worker',
+                  'services' => 'endpoint', 'persistentvolumeclaims' => 'data-pipeline-0'] as $type => $name) {
+            $this->kubeService->shouldReceive('get')
+                ->with(Mockery::on(static fn ($url) => str_ends_with($url, '/'.$type)))
+                ->once()->andReturn($resource($name));
+        }
+        $this->kubeService->shouldReceive('remove')
+            ->with(Mockery::on(static fn ($url) => str_ends_with($url, '/statefulsets/pipeline')))
+            ->once()->andReturn(['status' => 'error']);
+        $this->kubeService->shouldReceive('getError')->once()->andReturn('checkpoint guard denied deletion');
+
+        $result = $this->service->removeStream();
+        $this->assertSame('error', $result['status']);
+        $this->assertSame(['checkpoint guard denied deletion'], $result['message']);
+        // Any additional remove() call has no Mockery expectation and fails.
+    }
+
+    public function testResourceListFailureDoesNotDeleteAnything(): void
+    {
+        $this->kubeService->shouldReceive('get')->once()->andReturn(['status' => 'error']);
+        $this->kubeService->shouldReceive('getError')->once()->andReturn('Kubernetes API unavailable');
+        $this->kubeService->shouldNotReceive('remove');
+        $this->assertSame('error', $this->service->removeStream()['status']);
+    }
 }

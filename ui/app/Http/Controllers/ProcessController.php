@@ -648,13 +648,15 @@ class ProcessController extends Controller
                 }
             }
 
-            /** @var StreamsService $streamsService */
-            $streamsService = app(StreamsService::class);
-
-            $streamsService->removeConfigmap("configmap-p" . $process->id);
-
-            if ($streamsService->getErrors() !== []) {
-                $errors[] = $streamsService->getErrors();
+            // The process configmap is shared by its streams. A failed removal
+            // (for example a checkpoint fence) must not destroy live settings.
+            if (empty($errors)) {
+                /** @var StreamsService $streamsService */
+                $streamsService = app(StreamsService::class);
+                $streamsService->removeConfigmap("configmap-p" . $process->id);
+                if ($streamsService->getErrors() !== []) {
+                    $errors[] = $streamsService->getErrors();
+                }
             }
 
             if (!empty($errors)) {

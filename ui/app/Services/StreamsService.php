@@ -300,36 +300,45 @@ class StreamsService
 
     public function removeStream(): array
     {
-        $status = 'success';
         $forRemoving = [];
-        foreach (['deployments', 'services', 'statefulsets', 'persistentvolumeclaims'] as $item) {
+        // Resolve every resource before doing a destructive operation. In particular,
+        // a checkpoint guard can forbid deleting the StatefulSet. If that happens,
+        // keep the Service, the worker endpoint and all PVCs untouched.
+        foreach (['statefulsets', 'deployments', 'services', 'persistentvolumeclaims'] as $item) {
             $url = $this->prepareUrl($item);
             $allResourceList = $this->kubeService->get($url);
+            if ($allResourceList['status'] !== CurlService::STATUS_SUCCESS) {
+                $this->errors[] = $this->kubeService->getError();
+                return ['status' => 'error', 'message' => $this->errors];
+            }
 
-            if ($allResourceList['status'] === CurlService::STATUS_SUCCESS) {
-                foreach ($allResourceList['result']['items'] as $resource) {
-                    if (isset($resource['metadata']['labels']['streamID'])
-                        && $resource['metadata']['labels']['streamID'] == $this->id
-                    ) {
-                        $forRemoving[$item][] = $resource["metadata"]["name"];
-                    }
+            if (!is_array($allResourceList['result']['items'] ?? null)
+                || !empty($allResourceList['result']['metadata']['continue'])) {
+                $this->errors[] = "Incomplete Kubernetes resource list for $item";
+                return ['status' => 'error', 'message' => $this->errors];
+            }
+            foreach ($allResourceList['result']['items'] as $resource) {
+                $name = $resource['metadata']['name'];
+                if (($resource['metadata']['labels']['streamID'] ?? null) == $this->id
+                    || ($item === 'statefulsets' && $name === "$this->releaseName-m$this->id-pipeline")
+                ) {
+                    $forRemoving[$item][] = $name;
                 }
             }
         }
 
-
+        // StatefulSet first; never continue past a rejected or ambiguous deletion.
         foreach ($forRemoving as $type => $names) {
             foreach ($names as $name) {
                 $result = $this->removeObject($type, $name);
-
                 if ($result['status'] === CurlService::STATUS_ERROR) {
-                    $status = 'error';
                     $this->errors[] = $this->kubeService->getError();
+                    return ['status' => 'error', 'message' => $this->errors];
                 }
             }
         }
 
-        return ['status' => $status, 'message' => $this->errors];
+        return ['status' => 'success', 'message' => $this->errors];
     }
 
     protected function removeObject($type, $name): array

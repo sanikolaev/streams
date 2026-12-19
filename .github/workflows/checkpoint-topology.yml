@@ -1,0 +1,111 @@
+name: Checkpoint topology admission
+
+on:
+  pull_request:
+    paths:
+      - 'helm-chart/templates/checkpoint-guard.yaml'
+      - 'helm-chart/values.yaml'
+      - 'backup/checkpoint-topology.py'
+      - '.github/scripts/k8s/verify-checkpoint-topology.py'
+      - '.github/workflows/checkpoint-topology.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      APP_NAMESPACE: checkpoint-ci
+      RELEASE_NAME: checkpoint-ci
+      PIPELINE: checkpoint-ci-m42-pipeline
+      CHECKPOINT_POLICY_ONLY: '1'
+      TIMEOUT_SECONDS: 300
+      K3S_VERSION: v1.32.5+k3s1
+      K3S_BINARY_SHA256: 9624ef0534b1be432b4ce8dd94dcd7241ed02451d970a4d38943baccf5c60dce
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
+      - uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d
+      - run: bash .github/scripts/materialize-chart-version.sh
+      - run: bash .github/scripts/k8s/install-k3s.sh
+      - name: Create disposable pipeline with real Streams RBAC
+        run: |
+          set -euo pipefail
+          kubectl create namespace "$APP_NAMESPACE"
+          helm template "$RELEASE_NAME" helm-chart --namespace "$APP_NAMESPACE" \
+            --show-only templates/rolebinding.yaml | kubectl -n "$APP_NAMESPACE" apply -f -
+          cat <<'YAML' | kubectl -n "$APP_NAMESPACE" apply -f -
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: checkpoint-ci-test
+          spec:
+            clusterIP: None
+            selector:
+              app: checkpoint-ci
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: m42-pipeline
+          spec:
+            selector:
+              app: checkpoint-ci
+            ports:
+              - port: 9306
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: m42-pipeline-replication
+          spec:
+            clusterIP: None
+            selector:
+              app: checkpoint-ci
+            ports:
+              - port: 9306
+          ---
+          apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: checkpoint-ci-m42-pipeline
+          spec:
+            replicas: 1
+            serviceName: checkpoint-ci-test
+            selector:
+              matchLabels:
+                app: checkpoint-ci
+            template:
+              metadata:
+                labels:
+                  app: checkpoint-ci
+                annotations:
+                  fixture: "true"
+              spec:
+                containers:
+                  - name: pause
+                    image: rancher/mirrored-pause:3.6
+                    volumeMounts:
+                      - name: data
+                        mountPath: /data
+            volumeClaimTemplates:
+              - metadata:
+                  name: data
+                spec:
+                  accessModes: [ReadWriteOnce]
+                  resources:
+                    requests:
+                      storage: 32Mi
+          YAML
+          kubectl -n "$APP_NAMESPACE" rollout status "statefulset/$PIPELINE" --timeout=180s
+      - name: Verify topology admission and CLI concurrency independently of application build
+        run: python3 .github/scripts/k8s/verify-checkpoint-topology.py
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding -o yaml
+          kubectl -n "$APP_NAMESPACE" get statefulsets,pods,pvc -o yaml
+          kubectl -n "$APP_NAMESPACE" get events --sort-by=.lastTimestamp

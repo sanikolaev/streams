@@ -138,6 +138,7 @@ class Scaler
                 'threads'                 => $this->threads,
                 'readyReplicas'           => $this->readyReplicas,
                 'rolloutInProgress'       => $this->rolloutInProgress,
+                'checkpointLocked'        => $this->checkpointLocked,
                 'batchSize'               => $this->batchSize,
                 'maxBatchSize'            => $this->maxBatchSize,
                 'lastQueryProcessingTime' => $this->lastQueryProcessingTime,
@@ -212,6 +213,12 @@ class Scaler
 
     private function scale(?int $from = null)
     {
+        // The annotation is persistent; never expire it on a local timer. A concurrent
+        // acquisition is also protected by the resourceVersion test below.
+        if ($this->checkpointLocked) {
+            return;
+        }
+
         $skipScaling = getenv("SKIP_SCALING");
         if ( ! empty($skipScaling) && (int)$skipScaling === 1) {
             $message = 'SKIP_SCALING flag passed. Skipping scaling-related calculations for pipeline '.$this->label;
@@ -227,8 +234,6 @@ class Scaler
 
             return;
         }
-
-        $this->response->threads = $this->threads;
 
         $host
             = "https://kubernetes.default.svc/apis/apps/v1/namespaces/$this->namespace/statefulsets/$this->releaseName-$this->label-pipeline";
@@ -252,6 +257,8 @@ class Scaler
             return;
         }
 
+        // Report the new count only after Kubernetes accepted the CAS patch.
+        $this->response->threads = $this->threads;
         if ($from !== null) {
             $this->retainRemovedReplicaClaim($from);
         }
@@ -286,6 +293,7 @@ class Scaler
         $this->threads         = (int)($sts['spec']['replicas'] ?? $sts['status']['replicas'] ?? 1);
         $this->resourceVersion = (string)($sts['metadata']['resourceVersion'] ?? '');
         $this->annotations     = $sts['metadata']['annotations'] ?? null;
+        $this->checkpointLocked = array_key_exists(ScalingDecision::CHECKPOINT_EPOCH_ANNOTATION, $this->annotations ?? []);
         $this->nextScaling     = (int)($this->annotations[self::NEXT_SCALING_ANNOTATION] ?? 0);
         $this->readyReplicas = (int)($sts['status']['readyReplicas'] ?? 0);
 
