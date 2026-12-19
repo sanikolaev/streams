@@ -1,0 +1,43 @@
+name: Verified Manticore checkpoint experiment
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/review-verified-checkpoint.yml'
+      - '.github/scripts/checkpoint/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  frozen-checkpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CORE_REPO: sanikolaev/manticoresearch
+      CORE_RUN: '50424634348'
+      CORE_HEAD: 3682cd244faaa036e82f0bc9c887d86004cd8078
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Load exact CI-built fix image
+        env:
+          GH_TOKEN: ${{ secrets.MANTICORE_ARTIFACT_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          actual="$(gh api "repos/$CORE_REPO/actions/runs/$CORE_RUN" --jq '.head_sha + " " + .conclusion')"
+          test "$actual" = "$CORE_HEAD success"
+          gh run download "$CORE_RUN" --repo "$CORE_REPO" --name test_kit_light_docker --dir "$RUNNER_TEMP/checkpoint-image"
+          docker load -i "$RUNNER_TEMP/checkpoint-image/test_kit_light_docker.tar.gz"
+          docker run --rm --entrypoint searchd test-kit-light:img --version
+      - name: Restore frozen snapshot while live node serves queries
+        run: |
+          sudo env MANTICORE_IMAGE=test-kit-light:img CHECKPOINT_EVIDENCE="$RUNNER_TEMP/checkpoint-evidence.json" \
+            python3 .github/scripts/checkpoint/verify-frozen-checkpoint.py
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: checkpoint-evidence
+          path: ${{ runner.temp }}/checkpoint-evidence.json
+          if-no-files-found: error
