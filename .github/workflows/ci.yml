@@ -54,7 +54,35 @@ jobs:
       - name: Check pruning script syntax
         if: matrix.component == 'manticore'
         run: sh -n docker/manticore/prune-runtime.sh
-      - run: docker build -t streams/${{ matrix.component }}:ci -f docker/${{ matrix.component }}/Dockerfile docker/${{ matrix.component }}
+      # Research branch only. Never use an expiring cross-repository artifact as a release base.
+      - name: Load exact fixed Manticore core (research PR only)
+        if: matrix.component == 'manticore' && github.repository == 'sanikolaev/streams' && github.head_ref == 'experiment/streams-fixed-core-image'
+        env:
+          GH_TOKEN: ${{ secrets.MANTICORE_ARTIFACT_TOKEN || github.token }}
+          CORE_REPO: sanikolaev/manticoresearch
+          CORE_RUN: '50438767278'
+          CORE_HEAD: da853d6212ceaaa79cb74f3d457c81d9f27d9d5d
+        run: |
+          set -euo pipefail
+          actual="$(gh api "repos/$CORE_REPO/actions/runs/$CORE_RUN" --jq '.head_sha + " " + .conclusion')"
+          test "$actual" = "$CORE_HEAD success"
+          gh run download "$CORE_RUN" --repo "$CORE_REPO" --name test_kit_light_docker --dir "$RUNNER_TEMP/core-image"
+          gzip -dc "$RUNNER_TEMP/core-image/test_kit_light_docker.tar.gz" | docker load
+          docker image inspect test-kit-light:img >/dev/null
+          docker run --rm --entrypoint sh test-kit-light:img -ec 'sha256sum "$(command -v searchd)" | cut -d" " -f1' > "$RUNNER_TEMP/fixed-searchd.sha"
+      - name: Build Streams image
+        env:
+          FIXED_CORE: ${{ matrix.component == 'manticore' && github.repository == 'sanikolaev/streams' && github.head_ref == 'experiment/streams-fixed-core-image' }}
+        run: |
+          set -euo pipefail
+          if [ "$FIXED_CORE" = true ]; then
+            docker build --builder default --pull=false --build-arg MANTICORE_BASE=test-kit-light:img \
+              -t streams/manticore:ci -f docker/manticore/Dockerfile docker/manticore
+            docker run --rm --entrypoint sh streams/manticore:ci -ec 'sha256sum "$(command -v searchd)" | cut -d" " -f1' | cmp - "$RUNNER_TEMP/fixed-searchd.sha"
+            docker run --rm --entrypoint searchd streams/manticore:ci --version
+          else
+            docker build -t streams/${{ matrix.component }}:ci -f docker/${{ matrix.component }}/Dockerfile docker/${{ matrix.component }}
+          fi
       - name: Verify Manticore runtime
         if: matrix.component == 'manticore'
         run: |
