@@ -1,0 +1,51 @@
+name: Kubernetes verified checkpoint and PVC recovery
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/review-k8s-verified-checkpoint.yml'
+      - '.github/scripts/checkpoint/**'
+      - '.github/scripts/k8s/install-k3s.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  k8s-checkpoint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      TIMEOUT_SECONDS: 300
+      K3S_VERSION: v1.32.5+k3s1
+      K3S_BINARY_SHA256: 9624ef0534b1be432b4ce8dd94dcd7241ed02451d970a4d38943baccf5c60dce
+      CORE_REPO: sanikolaev/manticoresearch
+      CORE_RUN: '50424634348'
+      CORE_HEAD: 3682cd244faaa036e82f0bc9c887d86004cd8078
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d
+      - run: bash .github/scripts/k8s/install-k3s.sh
+      - name: Import exact CI-built Manticore fix into K3s
+        env:
+          GH_TOKEN: ${{ secrets.MANTICORE_ARTIFACT_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          actual="$(gh api "repos/$CORE_REPO/actions/runs/$CORE_RUN" --jq '.head_sha + " " + .conclusion')"
+          test "$actual" = "$CORE_HEAD success"
+          gh run download "$CORE_RUN" --repo "$CORE_REPO" --name test_kit_light_docker --dir "$RUNNER_TEMP/checkpoint-image"
+          gzip -dc "$RUNNER_TEMP/checkpoint-image/test_kit_light_docker.tar.gz" | sudo k3s ctr -n k8s.io images import -
+          sudo k3s ctr -n k8s.io images ls | grep 'docker.io/library/test-kit-light:img'
+      - name: Verify checkpoint, PVC cleanup fencing, process crashes and recovery
+        run: |
+          sudo env PATH="$PATH" KUBECONFIG="$KUBECONFIG" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            CHECKPOINT_DISPOSABLE_K3S=1 CHECKPOINT_K8S_EVIDENCE="$RUNNER_TEMP/checkpoint-k8s-evidence.json" \
+            python3 .github/scripts/checkpoint/verify-k8s-checkpoint.py
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: checkpoint-k8s-evidence
+          path: ${{ runner.temp }}/checkpoint-k8s-evidence.json
+          if-no-files-found: error
