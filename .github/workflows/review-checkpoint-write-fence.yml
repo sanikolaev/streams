@@ -39,7 +39,7 @@ jobs:
       - name: Try post-scale-down checkpoint without a global writer fence
         env:
           OPTIMISTIC_EVIDENCE: ${{ runner.temp }}/optimistic-postscale.json
-        run: python3 .github/scripts/checkpoint/verify-optimistic-postscale.py
+        run: sudo env PATH="$PATH" GITHUB_ACTIONS="$GITHUB_ACTIONS" OPTIMISTIC_EVIDENCE="$OPTIMISTIC_EVIDENCE" python3 .github/scripts/checkpoint/verify-optimistic-postscale.py
       - uses: actions/upload-artifact@v6
         if: success()
         with:
