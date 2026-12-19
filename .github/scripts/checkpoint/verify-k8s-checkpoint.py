@@ -404,8 +404,14 @@ def install():
 
 def container(volume):
     command = """set -eu
+case "$POD_NAME" in
+  manticore-[0-2]) SERVER_ID=$((100 + ${POD_NAME##*-}));;
+  independent-restore) SERVER_ID=200;;
+  *) echo "Unexpected fixture pod name: $POD_NAME" >&2; exit 1;;
+esac
 cat >/tmp/checkpoint.conf <<EOF
 searchd {
+  server_id = $SERVER_ID
   listen = 0.0.0.0:9308:http
   listen = 0.0.0.0:9306:mysql
   listen = $POD_IP:9312
@@ -426,7 +432,8 @@ exec searchd --nodetach --config /tmp/checkpoint.conf
 """
     return {"name": "searchd", "image": IMAGE, "imagePullPolicy": "Never",
             "command": ["/bin/sh", "-c", command],
-            "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}],
+            "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
+                    {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}],
             "securityContext": {"runAsUser": 0},
             "readinessProbe": {"tcpSocket": {"port": 9308}, "periodSeconds": 1, "failureThreshold": 60},
             "volumeMounts": [{"name": volume["name"], "mountPath": str(core.CONTAINER_DATA)}]}
