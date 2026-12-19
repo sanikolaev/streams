@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           kubectl create namespace "$APP_NAMESPACE"
           helm template "$RELEASE_NAME" helm-chart --namespace "$APP_NAMESPACE" \
-            --show-only templates/rolebinding.yaml | kubectl apply -f -
+            --show-only templates/rolebinding.yaml | kubectl -n "$APP_NAMESPACE" apply -f -
           cat <<'YAML' | kubectl -n "$APP_NAMESPACE" apply -f -
           apiVersion: v1
           kind: Service
