@@ -1,6 +1,7 @@
+ARG MANTICORE_BASE=manticoresearch/manticore:dev-32.0.5
 FROM composer:2.11.2 AS composer-bin
 
-FROM manticoresearch/manticore:dev-32.0.5 AS runtime-base
+FROM ${MANTICORE_BASE} AS runtime-base
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
