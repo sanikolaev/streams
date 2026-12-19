@@ -406,7 +406,7 @@ def container(volume):
     command = """set -eu
 case "$POD_NAME" in
   manticore-[0-2]) SERVER_ID=$((100 + ${POD_NAME##*-}));;
-  independent-restore) SERVER_ID=200;;
+  independent-restore) SERVER_ID=103;;
   *) echo "Unexpected fixture pod name: $POD_NAME" >&2; exit 1;;
 esac
 cat >/tmp/checkpoint.conf <<EOF
