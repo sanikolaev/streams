@@ -100,7 +100,19 @@ def main():
                         "--dry-run=server", actor=UI, check=False)
                 return res.returncode != 0 and "checkpoint guard: use full StatefulSet CAS patch" in res.stderr
 
-            wait(scale_denied, "Scale admission policy did not become active")
+            try:
+                wait(scale_denied, "Scale admission policy did not become active", seconds=20)
+            except RuntimeError:
+                r = k("scale", f"statefulset/{PIPELINE}", f"--replicas={replicas + 1}",
+                      "--dry-run=server", actor=UI, check=False)
+                print("scale result:", r.returncode, r.stdout, r.stderr, flush=True)
+                r = k("patch", "statefulset", PIPELINE, "--subresource=scale", "--type=merge",
+                      "-p", json.dumps({"spec": {"replicas": replicas + 1}}),
+                      "--dry-run=server", actor=UI, check=False)
+                print("scale patch result:", r.returncode, r.stdout, r.stderr, flush=True)
+                print(k("get", "validatingadmissionpolicy,validatingadmissionpolicybinding",
+                        "-o", "yaml").stdout, flush=True)
+                raise
             # Wait for all three policies, not just a successful apply.
             claim = f"data-{PIPELINE}-0"
             def ready():
@@ -111,7 +123,18 @@ def main():
                 return (pvc.returncode != 0 and "PVC deletion is disabled" in pvc.stderr
                         and retention.returncode != 0 and "requires Retain" in retention.stderr)
 
-            wait(ready, "PVC/retention policy did not become active")
+            try:
+                wait(ready, "PVC/retention policy did not become active", seconds=20)
+            except RuntimeError:
+                for result in [
+                    k("delete", "pvc", claim, "--dry-run=server", actor=UI, check=False),
+                    patch([{"op": "add", "path": "/spec/persistentVolumeClaimRetentionPolicy",
+                            "value": {"whenScaled": "Delete", "whenDeleted": "Retain"}}], check=False),
+                ]:
+                    print("policy result:", result.returncode, result.stdout, result.stderr, flush=True)
+                print(k("get", "validatingadmissionpolicy,validatingadmissionpolicybinding",
+                        "-o", "yaml").stdout, flush=True)
+                raise
             # Outside a held epoch a full StatefulSet patch is still allowed.
             patch([change])
             print("PASS: unlocked full StatefulSet patch allowed", flush=True)
