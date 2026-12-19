@@ -139,8 +139,8 @@ def scale_external(n, check=True):
              "-p", json.dumps({"spec": {"replicas": n}}), actor="scaler", check=check)
 
 
-def pod_identity():
-    pod = obj("pod", PODS[0])
+def pod_identity(name=PODS[0]):
+    pod = obj("pod", name)
     require(pod is not None and not pod["metadata"].get("deletionTimestamp"), "Source pod absent/terminating")
     cs = pod["status"]["containerStatuses"][0]
     require(cs["ready"] and cs["state"].get("running"), "Source container not ready")
@@ -260,21 +260,41 @@ def verify_marker(epoch, singleton=False):
     require(meta(obj("pvc", CLAIMS[0]), "uid") == proof["claims"][CLAIMS[0]], "Source PVC UID changed")
     require(set(proof["claims"]) == set(CLAIMS), "Unexpected claim set")
     verify_manifest(directory / "snapshot", proof["manifest"])
-    if singleton:
-        require(state["spec"]["replicas"] == 1 and state["status"]["observedGeneration"] == meta(state, "generation"),
-                "Scale-down not observed")
-        require(all(absent("pod", name) for name in PODS[1:]), "Retired pod is still present")
-    ip = obj("pod", PODS[0])["status"]["podIP"]
     size = 1 if singleton else 3
+    if proof.get("mode") == "postscale":
+        history = directory / "retirement.json"
+        require(history.is_file(), "Missing retirement record")
+        record = json.loads(history.read_text())
+        size = record["target_replicas"]
+        require(size in (1, 2) and proof["target_replicas"] == size
+                and record["epoch"] == epoch and record["sts_uid"] == proof["sts_uid"]
+                and record["source"] == proof["source"] and record["claims"] == proof["claims"]
+                and set(record["pods"]) == set(PODS)
+                and set(record["survivors"]) == set(PODS[:size])
+                and proof["survivors"] == record["survivors"]
+                and record["gtid"][0] == proof["gtid"][0]
+                and record["gtid"][1] <= proof["gtid"][1], "Retirement history changed")
+        singleton = True  # topology has reached its target, not necessarily one replica
+        require(table_tids(obj("pod", PODS[0])["status"]["podIP"]) == proof["tids"],
+                "Source table TIDs changed")
+        live_ips = [obj("pod", p)["status"]["podIP"] for p in PODS[:size]]
+        require(all(pod_identity(p) == record["survivors"][p] for p in PODS[:size]),
+                "Surviving replica identity changed")
+        require(same_gtid(live_ips) == proof["gtid"], "Surviving replica GTID changed")
+    if singleton:
+        require(state["spec"]["replicas"] == size and state["status"]["observedGeneration"] == meta(state, "generation"),
+                "Scale-down not observed")
+        require(all(absent("pod", name) for name in PODS[size:]), "Retired pod is still present")
+    ip = obj("pod", PODS[0])["status"]["podIP"]
     require(current_gtid(ip, size) == proof["gtid"], "Source GTID changed")
     require(logical_state(ip) == proof["state"], "Source logical state changed")
-    for claim in CLAIMS[1:]:
+    for i, claim in enumerate(CLAIMS[1:], start=1):
         current = obj("pvc", claim)
         if current:
             require(meta(current, "uid") == proof["claims"][claim]
-                    and not current["metadata"].get("deletionTimestamp"), "Retired claim changed")
-        elif not singleton:
-            raise SafetyError("Retired claim missing before scale-down")
+                    and not current["metadata"].get("deletionTimestamp"), "Claim changed")
+        elif not singleton or i < size:
+            raise SafetyError("Required claim missing")
     return proof
 
 
@@ -287,7 +307,8 @@ def controller(epoch, stage):
     if stage == "crash-before":
         os.kill(os.getpid(), signal.SIGKILL)
     deleted = 0
-    for name in CLAIMS[1:]:
+    retired = CLAIMS[proof.get("target_replicas", 1):]
+    for name in retired:
         verify_marker(epoch, singleton=True)
         claim = obj("pvc", name)
         if claim is None:
@@ -328,7 +349,7 @@ def controller(epoch, stage):
         deleted += 1
         if stage == "crash-after-one" and deleted == 1:
             os.kill(os.getpid(), signal.SIGKILL)
-    require(all(absent("pvc", claim) for claim in CLAIMS[1:]), "Cleanup incomplete")
+    require(all(absent("pvc", claim) for claim in retired), "Cleanup incomplete")
 
 
 def child(epoch, stage, expected=0, reason=None, env=None):
@@ -404,8 +425,14 @@ def install():
 
 def container(volume):
     command = """set -eu
+case "$POD_NAME" in
+  manticore-[0-2]) SERVER_ID=$((100 + ${POD_NAME##*-}));;
+  independent-restore) SERVER_ID=103;;
+  *) echo "Unexpected fixture pod name: $POD_NAME" >&2; exit 1;;
+esac
 cat >/tmp/checkpoint.conf <<EOF
 searchd {
+  server_id = $SERVER_ID
   listen = 0.0.0.0:9308:http
   listen = 0.0.0.0:9306:mysql
   listen = $POD_IP:9312
@@ -426,7 +453,8 @@ exec searchd --nodetach --config /tmp/checkpoint.conf
 """
     return {"name": "searchd", "image": IMAGE, "imagePullPolicy": "Never",
             "command": ["/bin/sh", "-c", command],
-            "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}],
+            "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
+                    {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}],
             "securityContext": {"runAsUser": 0},
             "readinessProbe": {"tcpSocket": {"port": 9308}, "periodSeconds": 1, "failureThreshold": 60},
             "volumeMounts": [{"name": volume["name"], "mountPath": str(core.CONTAINER_DATA)}]}
@@ -816,6 +844,246 @@ def main():
         os.close(fd)
 
 
+def table_tids(ip):
+    return {table: status(ip, f"SHOW TABLE {table} STATUS LIKE 'tid'")["tid"]
+            for table in core.TABLES}
+
+
+def postscale_candidate(epoch, record, fd, race=False):
+    """Disposable two-table proof; never use as an arbitrary-table production certifier."""
+    target = record["target_replicas"]
+    live_ips = [wait_pod(n) for n in PODS[:target]]
+    ip = live_ips[0]
+    directory = marker_dir(epoch)
+    require(not (directory / "proof.json").exists(), "Candidate would replace an existing proof")
+    require(pod_identity() == record["source"] and lock_epoch() == epoch,
+            "Source or topology changed since retirement")
+    state = sts()
+    require(state["spec"]["replicas"] == target and state["status"]["observedGeneration"] == meta(state, "generation")
+            and all(absent("pod", p) for p in PODS[target:]), "Retirement not observed")
+    require(all(pod_identity(p) == record["survivors"][p] for p in PODS[:target]), "Survivor identity changed")
+    assert_claims(record["claims"], CLAIMS)
+    sql(ip, "FLUSH RAMCHUNK tests")
+    sql(ip, "FLUSH ATTRIBUTES")
+    gtid, tids = same_gtid(live_ips), table_tids(ip)
+    require(gtid and gtid[0] == record["gtid"][0] and gtid[1] >= record["gtid"][1],
+            "Surviving primary does not cover pre-scale history")
+    expected = logical_state(ip)
+
+    def unchanged():
+        return (same_gtid(live_ips) == gtid and table_tids(ip) == tids
+                and all(logical_state(node) == expected for node in live_ips)
+                and all(pod_identity(p) == record["survivors"][p] for p in PODS[:target])
+                and lock_epoch() == epoch)
+
+    require(unchanged(), "Source changed before freeze")
+    require(all(locked(ip, t) == 0 for t in core.TABLES), "A table is already frozen")
+    snapshot = directory / "snapshot"
+    snapshot.mkdir()
+    res = sql(ip, "FREEZE pq,tests")
+    valid = False
+    try:
+        require(not res.get("warning") and all(locked(ip, t) == 1 for t in core.TABLES),
+                "Incomplete FREEZE")
+        core.syncfs(fd)
+        manifest = core.checkpoint_files(source_path(), snapshot, res["data"])
+        core.syncfs(fd)
+        if race:
+            sql(live_ips[-1], "INSERT INTO checkpoint:pq(id,query,tags) VALUES(800,'alpha','during-copy')")
+        if unchanged():
+            restore_check(snapshot, expected)
+            valid = unchanged()
+            if valid:
+                verify_manifest(snapshot, manifest)
+    finally:
+        sql(ip, "UNFREEZE pq,tests")
+    # Do not publish a proof if unfreeze or any validation failed. A further
+    # concurrent write will also be checked by the deletion coordinator.
+    if not valid or not unchanged():
+        shutil.rmtree(snapshot)
+        return None
+    proof = {"mode": "postscale", "namespace": NS, "epoch": epoch,
+             "sts_uid": record["sts_uid"], "revision": state["status"]["currentRevision"],
+             "source": record["source"], "gtid": gtid, "tids": tids,
+             "target_replicas": target, "survivors": record["survivors"],
+             "claims": record["claims"], "manifest": manifest, "state": expected}
+    durable_json(directory / "proof.json", proof)
+    core.fsync_path(directory.parent)
+    core.syncfs(fd)
+    verify_marker(epoch, singleton=True)
+    return proof
+
+
+def postscale_main(target=1):
+    require(target in (1, 2), "Unsupported fixture target")
+    require(k("get", "namespace", NS, namespace=False, check=False).returncode != 0,
+            "Fixture namespace already exists")
+    nodes = json.loads(k("get", "nodes", "-o", "json", namespace=False).stdout)["items"]
+    require(len(nodes) == 1 and "k3s" in nodes[0]["status"]["nodeInfo"]["kubeletVersion"],
+            "Not disposable single-node K3s")
+    install()
+    ips = wait_all()
+    wait_gate()
+    expected = seed(ips)
+    epoch = uuid.uuid4().hex
+    patch_sts(epoch_patch(epoch, sts()))
+    state = sts()
+    initial = same_gtid(ips)
+    require(initial is not None, "No common GTID before retirement")
+    claims = {c: meta(obj("pvc", c), "uid") for c in CLAIMS}
+    volumes = {c: volume_path(c) for c in CLAIMS}
+    record = {"epoch": epoch, "sts_uid": meta(state, "uid"), "source": pod_identity(),
+              "gtid": initial, "claims": claims, "target_replicas": target,
+              "survivors": {p: pod_identity(p) for p in PODS[:target]},
+              "pods": {p: meta(obj("pod", p), "uid") for p in PODS}}
+    fd = os.open(source_path(), os.O_RDONLY | os.O_DIRECTORY)
+    directory = marker_dir(epoch)
+    directory.mkdir(parents=True, exist_ok=False)
+    durable_json(directory / "retirement.json", record)
+    core.fsync_path(directory.parent)
+    core.syncfs(fd)
+    stop_writer = threading.Event()
+    stop_reader = threading.Event()
+    stop_scaler = threading.Event()
+    pq_acks, rt_acks, write_errors, reads, read_errors, attempts, scale_errors = ([] for _ in range(7))
+
+    def writer():
+        for i in range(100, 300):
+            if stop_writer.is_set():
+                return
+            try:
+                sql(ips[2], f"INSERT INTO checkpoint:pq(id,query,tags) VALUES({i},'alpha','retiring')")
+                pq_acks.append(i)
+                sql(ips[2], f"INSERT INTO checkpoint:tests(id,body,score,label) VALUES({i},'delta',1,'retiring')")
+                rt_acks.append(i)
+            except Exception as exc:
+                write_errors.append(str(exc))
+                return
+            stop_writer.wait(.03)
+
+    def reader():
+        while not stop_reader.is_set():
+            try:
+                require(rows(ips[0], "CALL PQ('pq','beta',0 AS docs_json)") == expected["matches_beta"],
+                        "Live query result changed")
+                reads.append(time.monotonic())
+            except Exception as exc:
+                read_errors.append(str(exc))
+                return
+            stop_reader.wait(.05)
+
+    def rival_scaler():
+        while not stop_scaler.is_set():
+            try:
+                deny(scale_external(3, check=False), "checkpoint: cleanup epoch held")
+                attempts.append(1)
+            except Exception as exc:
+                scale_errors.append(str(exc))
+                return
+            stop_scaler.wait(.1)
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (writer, reader, rival_scaler)]
+    for t in threads:
+        t.start()
+    try:
+        wait_for(lambda: len(pq_acks) >= 5 and len(rt_acks) >= 5 and len(reads) >= 3,
+                 "live retiring writer and queries", 20)
+        # Both original PVCs must persist while the pods depart.
+        scale_locked(target, epoch)
+        wait_absent("pod", PODS[2])
+        stop_writer.set()
+        threads[0].join(timeout=35)
+        require(not threads[0].is_alive(), "Writer did not finish")
+        for name in PODS[target:]:
+            wait_absent("pod", name)
+        wait_for(lambda: same_gtid(ips[:target]) and sts()["status"]["observedGeneration"] == meta(sts(), "generation"),
+                 "survivors primary/synced and scale-down observed")
+        final = logical_state(ips[0])
+        require(all(logical_state(i) == final for i in ips[:target]), "Surviving replicas disagree")
+        require(set(pq_acks) <= {int(r["id"]) for r in final["pq"]}
+                and set(rt_acks) <= {int(r["id"]) for r in final["tests"]},
+                "Surviving primary lacks acknowledged writes from a retired replica")
+        assert_claims(claims, CLAIMS)
+        child(epoch, "resume", expected=42, reason="Missing verified marker")
+        passed("post-scale: acknowledged PQ and RT writes survive retirement, all PVCs remain")
+
+        require(postscale_candidate(epoch, record, fd, race=True) is None, "Raced candidate falsely certified")
+        child(epoch, "resume", expected=42, reason="Missing verified marker")
+        assert_claims(claims, CLAIMS)
+        passed("post-scale: concurrent mutation invalidates candidate and deletion is rejected")
+
+        wait_for(lambda: same_gtid(ips[:target]), "survivors agree after raced copy")
+        proof = postscale_candidate(epoch, record, fd)
+        require(proof is not None, "Quiet interval was not certified")
+        require(set(pq_acks) | {800} <= {int(r["id"]) for r in proof["state"]["pq"]}
+                and set(rt_acks) <= {int(r["id"]) for r in proof["state"]["tests"]},
+                "Independent restore omitted retiring writes")
+        child(epoch, "wrong-precondition")
+        assert_claims(claims, CLAIMS)
+        # A new write after certification must conservatively invalidate the
+        # deletion authorization in this experiment, even if it is not present
+        # on either retired replica. Keep both claims and certify again.
+        sql(ips[target-1], "INSERT INTO checkpoint:pq(id,query,tags) VALUES(900,'alpha','after-proof')")
+        wait_for(lambda: 900 in {int(r["id"]) for r in logical_state(ips[0])["pq"]}, "post-proof write applied")
+        child(epoch, "resume", expected=42, reason="Source table TIDs changed")
+        assert_claims(claims, CLAIMS)
+        wait_for(lambda: same_gtid(ips[:target]), "survivors agree after post-proof write")
+        (directory / "proof.json").unlink()
+        core.fsync_path(directory)
+        shutil.rmtree(directory / "snapshot")
+        proof = postscale_candidate(epoch, record, fd)
+        require(proof is not None and 900 in {int(r["id"]) for r in proof["state"]["pq"]},
+                "Recertification omitted the post-proof write")
+        passed("post-scale: post-certificate write rejected; quiet recertification includes it")
+
+        child(epoch, "crash-after-one", expected=-signal.SIGKILL)
+        assert_claims(claims, CLAIMS[:target] + CLAIMS[target+1:])
+        require(lock_epoch() == epoch, "Epoch lost after coordinator crash")
+        deny(scale_external(3, check=False), "checkpoint: cleanup epoch held")
+        child(epoch, "resume")
+        assert_claims(claims, CLAIMS[:target])
+        for c in CLAIMS[target:]:
+            pv, path = volumes[c]
+            wait_absent("pv", pv)
+            wait_for(lambda: not path.exists(), f"retired fixture PV {c} removed")
+        require(all(logical_state(ip) == proof["state"] for ip in ips[:target])
+                and all(volumes[c][1].is_dir() for c in CLAIMS[:target]),
+                "Source data changed during cleanup")
+        passed("post-scale: real retired PVCs and local-path PVs deleted with crash-safe resumption")
+
+        stop_reader.set()
+        stop_scaler.set()
+        for t in threads:
+            t.join(timeout=35)
+        require(not any(t.is_alive() for t in threads) and not read_errors and not scale_errors
+                and reads and attempts, (read_errors, scale_errors))
+        release(epoch)
+        scale_external(3)
+        restarted = wait_all()
+        for ip in restarted[target:]:
+            sql(ip, f"JOIN CLUSTER checkpoint AT '{restarted[0]}:9312'")
+        wait_for(lambda: same_gtid(restarted), "fresh replicas synchronized")
+        require(all(logical_state(ip) == proof["state"] for ip in restarted), "New replicas lack checkpoint data")
+        require(all(meta(obj("pvc", c), "uid") == claims[c] for c in CLAIMS[:target])
+                and all(meta(obj("pvc", c), "uid") != claims[c] for c in CLAIMS[target:]),
+                "Unexpected recreated claim UIDs")
+        passed("post-scale: scale-up creates fresh PVCs and replicates the verified state")
+        evidence = {"checks": EVIDENCE, "target_replicas": target, "pq_acked_on_retiring_node": len(pq_acks),
+                    "rt_acked_on_retiring_node": len(rt_acks), "retiring_writer_errors": len(write_errors),
+                    "reads_completed": len(reads), "denied_scale_attempts": len(attempts),
+                    "pre_retirement_gtid": record["gtid"], "checkpoint_gtid": proof["gtid"],
+                    "scope": "single-node disposable K3s; bounded two-table fixture; not production"}
+        print(json.dumps(evidence, indent=2), flush=True)
+        durable_json(Path(os.environ["CHECKPOINT_K8S_EVIDENCE"]), evidence)
+    finally:
+        stop_writer.set()
+        stop_reader.set()
+        stop_scaler.set()
+        for t in threads:
+            t.join(timeout=35)
+        os.close(fd)
+
+
 def cleanup(failed):
     if failed:
         print(k("get", "sts,pods,pvc", "-o", "wide", check=False).stdout)
@@ -834,6 +1102,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--controller", choices=["preflight", "wrong-precondition", "crash-before", "crash-after-one", "resume"])
     parser.add_argument("--epoch")
+    parser.add_argument("--postscale", action="store_true")
+    parser.add_argument("--postscale-target", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     if args.controller:
         try:
@@ -849,7 +1119,10 @@ if __name__ == "__main__":
         require(k("get", "namespace", NS, namespace=False, check=False).returncode != 0,
                 "Refusing to reuse existing fixture namespace")
         try:
-            main()
+            if args.postscale:
+                postscale_main(args.postscale_target)
+            else:
+                main()
             failed = False
         finally:
             if CREATED_NAMESPACE:

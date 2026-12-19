@@ -14,6 +14,10 @@ permissions:
 
 jobs:
   k8s-checkpoint:
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [prescale, postscale, postscale-stepwise]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -21,8 +25,8 @@ jobs:
       K3S_VERSION: v1.32.5+k3s1
       K3S_BINARY_SHA256: 9624ef0534b1be432b4ce8dd94dcd7241ed02451d970a4d38943baccf5c60dce
       CORE_REPO: sanikolaev/manticoresearch
-      CORE_RUN: '50424634348'
-      CORE_HEAD: 3682cd244faaa036e82f0bc9c887d86004cd8078
+      CORE_RUN: '50438767278'
+      CORE_HEAD: da853d6212ceaaa79cb74f3d457c81d9f27d9d5d
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d
@@ -39,13 +43,16 @@ jobs:
           sudo k3s ctr -n k8s.io images ls | grep 'docker.io/library/test-kit-light:img'
       - name: Verify checkpoint, PVC cleanup fencing, process crashes and recovery
         run: |
+          args=()
+          if [ "${{ matrix.protocol }}" = postscale ]; then args+=(--postscale); fi
+          if [ "${{ matrix.protocol }}" = postscale-stepwise ]; then args+=(--postscale --postscale-target 2); fi
           sudo env PATH="$PATH" KUBECONFIG="$KUBECONFIG" \
             GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
             CHECKPOINT_DISPOSABLE_K3S=1 CHECKPOINT_K8S_EVIDENCE="$RUNNER_TEMP/checkpoint-k8s-evidence.json" \
-            python3 .github/scripts/checkpoint/verify-k8s-checkpoint.py
+            python3 .github/scripts/checkpoint/verify-k8s-checkpoint.py "${args[@]}"
       - uses: actions/upload-artifact@v6
         if: success()
         with:
-          name: checkpoint-k8s-evidence
+          name: checkpoint-k8s-evidence-${{ matrix.protocol }}
           path: ${{ runner.temp }}/checkpoint-k8s-evidence.json
           if-no-files-found: error

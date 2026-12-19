@@ -1,0 +1,50 @@
+name: Native checkpoint write-fence primitives
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/checkpoint/verify-write-fence-primitives.py'
+      - '.github/scripts/checkpoint/verify-optimistic-postscale.py'
+      - '.github/workflows/review-checkpoint-write-fence.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native-fence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CORE_REPO: sanikolaev/manticoresearch
+      CORE_RUN: '50438767278'
+      CORE_HEAD: da853d6212ceaaa79cb74f3d457c81d9f27d9d5d
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Import exact CI-built Manticore fix
+        env:
+          GH_TOKEN: ${{ secrets.MANTICORE_ARTIFACT_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          actual="$(gh api "repos/$CORE_REPO/actions/runs/$CORE_RUN" --jq '.head_sha + " " + .conclusion')"
+          test "$actual" = "$CORE_HEAD success"
+          gh run download "$CORE_RUN" --repo "$CORE_REPO" --name test_kit_light_docker --dir "$RUNNER_TEMP/checkpoint-image"
+          gzip -dc "$RUNNER_TEMP/checkpoint-image/test_kit_light_docker.tar.gz" | docker load
+          docker image inspect test-kit-light:img >/dev/null
+      - name: Test native read-only, LOCK TABLES, and maintenance behavior
+        env:
+          CHECKPOINT_FENCE_EVIDENCE: ${{ runner.temp }}/native-fence.json
+        run: python3 .github/scripts/checkpoint/verify-write-fence-primitives.py
+      - name: Try post-scale-down checkpoint without a global writer fence
+        env:
+          OPTIMISTIC_EVIDENCE: ${{ runner.temp }}/optimistic-postscale.json
+        run: sudo env PATH="$PATH" GITHUB_ACTIONS="$GITHUB_ACTIONS" OPTIMISTIC_EVIDENCE="$OPTIMISTIC_EVIDENCE" python3 .github/scripts/checkpoint/verify-optimistic-postscale.py
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: native-fence-evidence
+          path: |
+            ${{ runner.temp }}/native-fence.json
+            ${{ runner.temp }}/optimistic-postscale.json
+          if-no-files-found: error
