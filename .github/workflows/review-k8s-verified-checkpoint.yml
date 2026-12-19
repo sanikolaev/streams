@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protocol: [prescale, postscale]
+        protocol: [prescale, postscale, postscale-stepwise]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -45,6 +45,7 @@ jobs:
         run: |
           args=()
           if [ "${{ matrix.protocol }}" = postscale ]; then args+=(--postscale); fi
+          if [ "${{ matrix.protocol }}" = postscale-stepwise ]; then args+=(--postscale --postscale-target 2); fi
           sudo env PATH="$PATH" KUBECONFIG="$KUBECONFIG" \
             GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
             CHECKPOINT_DISPOSABLE_K3S=1 CHECKPOINT_K8S_EVIDENCE="$RUNNER_TEMP/checkpoint-k8s-evidence.json" \
