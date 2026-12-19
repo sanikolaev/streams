@@ -700,7 +700,7 @@ def main():
                 "clusters": [{"name": "unreachable", "cluster": {"server": "https://127.0.0.1:1",
                               "insecure-skip-tls-verify": True}}],
                 "contexts": [{"name": "unreachable", "context": {"cluster": "unreachable", "user": "none"}}],
-                "current-context": "unreachable", "users": [{"name": "none", "user": {}}]}))
+                "current-context": "unreachable", "users": [{"name": "none", "user": {"token": "fixture-unreachable"}}]}))
             child(epoch, "resume", expected=1, reason="connection refused",
                   env=dict(os.environ, KUBECONFIG=str(config)))
         assert_claims(claims, [CLAIMS[0], CLAIMS[2]])
