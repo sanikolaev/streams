@@ -23,7 +23,7 @@ def docker(*args, check=True, capture=True):
 
 def mysql(port, statement, check=True):
     return docker("exec", NAME, "mysql", "--ssl-mode=DISABLED", "-h127.0.0.1",
-                  "-P" + str(port), "--connect-timeout=3", "-N", "-B", "-e",
+                  "-P" + str(port), "--connect-timeout=3", "--skip-table", "--batch", "--raw", "--skip-column-names", "-e",
                   statement, check=check)
 
 
@@ -140,7 +140,7 @@ exec searchd --nodetach --config /tmp/fence.conf
     evidence("LOCK TABLES READ on replicated tables", {"rejected": True, "error": lock.stderr.strip()})
     # Maintenance only rejects new ordinary connections.
     p = subprocess.Popen(["docker", "exec", "-i", NAME, "mysql", "--ssl-mode=DISABLED",
-                          "-h127.0.0.1", "-P9306", "--connect-timeout=3", "-N", "-B",
+                          "-h127.0.0.1", "-P9306", "--connect-timeout=3", "--skip-table", "--batch", "--raw", "--skip-column-names",
                           "--unbuffered"], text=True, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
