@@ -35,6 +35,8 @@ spec:
             subPath: process.json
             readOnly: true
         env:
+          - name: CHECKPOINT_GUARD_ENABLED
+            value: {{ .Values.checkpointGuard.enabled | quote }}
           - name: DB_HOST
             value: "{{ include "manticore-streams.fullname" . }}-mysql-service"
           - name: DB_DATABASE

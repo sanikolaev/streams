@@ -7,6 +7,7 @@
 {{- end }}
 {{- $names := list }}
 {{- $claimPrefixes := list }}
+{{- $services := list }}
 {{- range .Values.checkpointGuard.pipelineIds }}
 {{- $id := toString . }}
 {{- if not (regexMatch "^[1-9][0-9]*$" $id) }}
@@ -15,6 +16,8 @@
 {{- $name := printf "%s-m%s-pipeline" $.Release.Name $id }}
 {{- $names = append $names $name }}
 {{- $claimPrefixes = append $claimPrefixes (printf "data-%s-" $name) }}
+{{- $services = append $services (printf "m%s-pipeline" $id) }}
+{{- $services = append $services (printf "m%s-pipeline-replication" $id) }}
 {{- end }}
 {{- $key := printf "streams-checkpoint-%s" (printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 16) }}
 {{- $group := printf "streams-checkpoint-operators:%s:%s" .Release.Namespace .Release.Name }}
@@ -78,8 +81,8 @@ spec:
         request.operation != 'CREATE' || !variables.newLocked
       message: "checkpoint epoch cannot be set on StatefulSet creation"
     - expression: >-
-        request.operation != 'DELETE' || !variables.oldLocked
-      message: "checkpoint topology lock: StatefulSet deletion denied"
+        request.operation != 'DELETE'
+      message: "checkpoint guard: StatefulSet deletion denied while guard is enabled"
     - expression: >-
         request.operation != 'UPDATE' ||
         (!variables.oldLocked && !variables.newLocked) ||
@@ -149,7 +152,29 @@ spec:
     # needs a separately verified checkpoint and UID-specific authorization.
     - expression: "false"
       message: "checkpoint guard: PVC deletion is disabled until verified cleanup is implemented"
-{{- range $suffix := list "topology" "scale" "pvc" }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $key }}-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["services"]
+        scope: Namespaced
+  matchConditions:
+    - name: selected-services
+      expression: >-
+        request.namespace == {{ .Release.Namespace | toJson }} &&
+        oldObject.metadata.name in {{ $services | uniq | toJson }}
+  validations:
+    - expression: "false"
+      message: "checkpoint guard: pipeline Service deletion denied"
+{{- range $suffix := list "topology" "scale" "pvc" "services" }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

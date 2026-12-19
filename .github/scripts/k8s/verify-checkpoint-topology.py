@@ -120,7 +120,9 @@ def main():
                 retention = patch([{"op": "add", "path": "/spec/persistentVolumeClaimRetentionPolicy",
                                     "value": {"whenScaled": "Delete", "whenDeleted": "Retain"}}],
                                   check=False)
-                return (pvc.returncode != 0 and "PVC deletion is disabled" in pvc.stderr
+                service = k("delete", "service", f"m{STREAM}-pipeline", "--dry-run=server", actor=UI, check=False)
+                return (service.returncode != 0 and "pipeline Service deletion denied" in service.stderr
+                        and pvc.returncode != 0 and "PVC deletion is disabled" in pvc.stderr
                         and retention.returncode != 0 and "requires Retain" in retention.stderr)
 
             try:
@@ -135,6 +137,10 @@ def main():
                 print(k("get", "validatingadmissionpolicy,validatingadmissionpolicybinding",
                         "-o", "yaml").stdout, flush=True)
                 raise
+            denied(k("delete", "statefulset", PIPELINE, "--dry-run=server", actor=UI, check=False),
+                   "checkpoint guard: StatefulSet deletion denied")
+            denied(k("delete", "service", f"m{STREAM}-pipeline", "--dry-run=server", actor=UI, check=False),
+                   "checkpoint guard: pipeline Service deletion denied")
             # Outside a held epoch a full StatefulSet patch is still allowed.
             patch([change])
             print("PASS: unlocked full StatefulSet patch allowed", flush=True)
@@ -163,7 +169,9 @@ def main():
                 # The pod-template annotations map is present in the actual chart.
                 denied(patch(operation, check=False), "checkpoint topology lock: StatefulSet update denied")
             denied(k("delete", "statefulset", PIPELINE, "--cascade=orphan", "--dry-run=server",
-                     actor=UI, check=False), "checkpoint topology lock: StatefulSet deletion denied")
+                     actor=UI, check=False), "checkpoint guard: StatefulSet deletion denied")
+            denied(k("delete", "service", f"m{STREAM}-pipeline-replication", "--dry-run=server", actor=UI, check=False),
+                   "checkpoint guard: pipeline Service deletion denied")
             denied(k("delete", "pvc", claim, "--dry-run=server", actor=UI, check=False),
                    "PVC deletion is disabled")
             denied(k("scale", f"statefulset/{PIPELINE}", f"--replicas={replicas + 1}",

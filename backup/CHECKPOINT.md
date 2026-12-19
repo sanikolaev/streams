@@ -15,8 +15,10 @@ must be able to manage cluster-scoped admission policies and bindings.
 The selected StatefulSet names are RELEASE-m<ID>-pipeline. The names (not
 labels) protect also old data claims with missing labels. While enabled:
 
-- PVC delete and native Delete retention policies are denied for selected
-  pipelines, including when the topology fence is not held.
+- StatefulSet, client/replication Service and PVC deletes, and native Delete
+  retention policies are denied for selected pipelines, including when the topology
+  fence is not held. The pre-delete Helm hook refuses uninstall while enabled.
+  The UI stops on rejected deletion rather than removing services or shared settings.
 - The /scale subresource is denied because it cannot check the StatefulSet's
   annotation. Unlocked normal scaler changes use the existing full-object
   resourceVersion compare-and-swap patch.
