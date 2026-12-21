@@ -116,7 +116,7 @@ def run_case(mode, topology, repeat):
         expected = list(range(1, next_id))
         for ip in nodes:
             for table in ("pq", "tests"):
-                actual = [int(r["id"]) for r in rows(ip, f"SELECT id FROM {table} ORDER BY id LIMIT 3000 OPTION max_matches=3000")]
+                actual = [int(r["id"]) for r in rows(ip, f"SELECT id FROM {table} ORDER BY id ASC LIMIT 3000 OPTION max_matches=3000")]
                 assert actual == expected, (table, len(actual), len(expected))
         output = {
             "mode": mode, "topology": topology, "repeat": repeat, "batches": batches,
@@ -130,6 +130,7 @@ def run_case(mode, topology, repeat):
             reader.join(timeout=35)
         for name in reversed(names):
             fixture.docker("rm", "-f", name, check=False)
+            fixture.NAMES.remove(name)
 
 
 def main():
