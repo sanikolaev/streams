@@ -1,0 +1,48 @@
+name: Checkpoint binlog flush benchmark
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/checkpoint/benchmark-binlog-flush.py'
+      - '.github/workflows/review-binlog-flush-benchmark.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  paired-benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        replicas: [1, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CORE_REPO: sanikolaev/manticoresearch
+      CORE_RUN: '50438767278'
+      CORE_HEAD: da853d6212ceaaa79cb74f3d457c81d9f27d9d5d
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Import exact CI-built Manticore fix
+        env:
+          GH_TOKEN: ${{ secrets.MANTICORE_ARTIFACT_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          actual="$(gh api "repos/$CORE_REPO/actions/runs/$CORE_RUN" --jq '.head_sha + " " + .conclusion')"
+          test "$actual" = "$CORE_HEAD success"
+          gh run download "$CORE_RUN" --repo "$CORE_REPO" --name test_kit_light_docker --dir "$RUNNER_TEMP/checkpoint-image"
+          gzip -dc "$RUNNER_TEMP/checkpoint-image/test_kit_light_docker.tar.gz" | docker load
+          docker run --rm --entrypoint searchd test-kit-light:img --version
+      - name: Run paired binlog flush baseline
+        run: |
+          sudo env PATH="$PATH" GITHUB_ACTIONS="$GITHUB_ACTIONS" BINLOG_BENCH_DISPOSABLE=1 \
+            python3 .github/scripts/checkpoint/benchmark-binlog-flush.py \
+              --topology "${{ matrix.replicas }}" --output "$RUNNER_TEMP/binlog-benchmark.json"
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: binlog-benchmark-${{ matrix.replicas }}-replicas
+          path: ${{ runner.temp }}/binlog-benchmark.json
+          if-no-files-found: error

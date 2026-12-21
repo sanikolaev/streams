@@ -79,7 +79,9 @@ def wait_for(fn, description, seconds=120):
     raise RuntimeError(f"Timeout: {description}; last error: {last}")
 
 
-def start_node(label, directory):
+def start_node(label, directory, binlog_flush=1):
+    if binlog_flush not in (1, 2):
+        raise ValueError("Unsupported benchmark binlog_flush")
     name = PREFIX + "-" + label
     directory.mkdir(exist_ok=True)
     NAMES.append(name)
@@ -103,6 +105,7 @@ searchd {
 EOF
 exec searchd --nodetach --config /tmp/checkpoint.conf
 """
+    command = command.replace("binlog_flush = 1", f"binlog_flush = {binlog_flush}")
     docker("run", "-d", "--name", name, "--network", NETWORK,
            "--user", "0", "-e", "MANTICORE_NO_BUDDY=1",
            "--mount", f"type=bind,source={directory},target={CONTAINER_DATA}",
