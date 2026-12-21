@@ -467,3 +467,4 @@ affinity: {}
 checkpointGuard:
   enabled: false
   pipelineIds: []
+  recordRetirementObservations: false

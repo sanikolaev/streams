@@ -230,6 +230,59 @@ def main():
             assert sts()["spec"]["replicas"] == replicas
             patch([change])
             print("PASS: stale scaler CAS rejected; normal patch allowed after release", flush=True)
+            # A persisted observation is diagnostic even when it survives a
+            # coordinator restart. Run a real one-step scale in the disposable
+            # pause-pod fixture, without affecting the application pipeline.
+            if os.environ.get("CHECKPOINT_POLICY_ONLY") == "1":
+                patch([change], dry=False)
+                k("rollout", "status", "statefulset/" + PIPELINE, "--timeout=180s")
+                before = sts()
+                old_count = before["spec"]["replicas"]
+                assert old_count == replicas + 1
+                pods = [data("get", "pod", f"{PIPELINE}-{i}") for i in range(old_count)]
+                claims = [data("get", "pvc", f"data-{PIPELINE}-{i}") for i in range(old_count)]
+                # Use the production PHP observation constructor on live
+                # Kubernetes objects, not a fabricated list of identities.
+                payload = json.dumps([before, replicas, pods, claims])
+                php = subprocess.run(
+                    ["php", "-r", "require 'docker/scaler/decision.php'; "
+                     "$a = json_decode(stream_get_contents(STDIN), true); "
+                     "echo json_encode(ScalingDecision::retirementObservation(...$a));"],
+                    input=payload, text=True, capture_output=True, timeout=20, check=True,
+                )
+                observation = json.loads(php.stdout)
+                assert observation is not None, php.stdout
+                key = "manticoresearch.com/retirement-observation"
+                pointer = "/metadata/annotations/" + key.replace("/", "~1")
+                ops = [
+                    {"op": "test", "path": "/metadata/uid", "value": before["metadata"]["uid"]},
+                    {"op": "test", "path": "/metadata/resourceVersion", "value": before["metadata"]["resourceVersion"]},
+                    {"op": "replace", "path": "/spec/replicas", "value": replicas},
+                    {"op": "add", "path": pointer, "value": json.dumps(observation)}
+                    if "annotations" in before["metadata"] else
+                    {"op": "add", "path": "/metadata/annotations", "value": {key: json.dumps(observation)}},
+                ]
+                patch(ops, dry=False)
+                k("rollout", "status", "statefulset/" + PIPELINE, "--timeout=180s")
+                for _ in range(2):
+                    status = json.loads(run(guard + ["status"]).stdout)["retirement"]
+                    assert status["state"] == "observed-topology-only", status
+                    assert status["cleanupAuthorized"] is False, status
+                    assert status["observation"]["replicas"][-1]["claimUid"] == claims[-1]["metadata"]["uid"]
+                retired_claim = claims[-1]["metadata"]["name"]
+                assert data("get", "pvc", retired_claim)["metadata"]["uid"] == claims[-1]["metadata"]["uid"]
+                denied(k("delete", "pvc", retired_claim, "--dry-run=server", actor=UI, check=False),
+                       "PVC deletion is disabled")
+                # Real later topology changes invalidate the old generation
+                # even if a non-scaler actor leaves the observation intact.
+                patch([change], dry=False)
+                k("rollout", "status", "statefulset/" + PIPELINE, "--timeout=180s")
+                patch([{"op": "replace", "path": "/spec/replicas", "value": replicas}], dry=False)
+                k("rollout", "status", "statefulset/" + PIPELINE, "--timeout=180s")
+                status = json.loads(run(guard + ["status"]).stdout)["retirement"]
+                assert status["state"] == "stale" and status["cleanupAuthorized"] is False, status
+                print("PASS: real retirement observation survived independent status processes; later topology invalidated it", flush=True)
+
         finally:
             if forward is not None:
                 forward.terminate()
