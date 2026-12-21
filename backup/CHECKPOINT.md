@@ -74,3 +74,26 @@ The Manticore runtime base also needs the tested PQ persistence fix. Automatic
 PVC cleanup MUST remain disabled until a real write/DDL fence, durable
 independently restored checkpoint, and UID-conditional deletion authorization
 are integrated and tested against the actual Streams deployment.
+
+
+## Phase 2: diagnostic retirement observation (opt-in)
+
+Set `checkpointGuard.recordRetirementObservations: true` alongside the enabled
+guard and explicit pipeline IDs to test the actual scaler's retirement journal.
+Ordinary one-step scale-down captures the live StatefulSet UID/generation and
+all expected pod/PVC UIDs and bound volume names; the scaler writes the
+observation annotation in the same resourceVersion CAS as the replica change.
+An incomplete identity snapshot prevents that experimental scale-down.
+There is no change to ordinary installations. A subsequent scaler topology
+change removes or replaces the record. `checkpoint-topology.py status` reports
+whether its original StatefulSet UID, replica count and next generation still
+match. It explicitly returns `cleanupAuthorized: false`, even after restart.
+
+This is deliberately **not** a durable exclusive retirement operation yet.
+The pod/PVC reads are not atomic with the StatefulSet CAS, another actor may
+change metadata, and it records neither replication history nor a restored
+checkpoint. A later topology change invalidates the record even if the replica
+count returns to its original value. Never treat this diagnostic data as
+authorization for deleting a claim. All guard PVC deletion prohibitions remain
+in force; the option is off by default. A standalone, tested reconciler and
+complete durable proof are required before any cleanup can be enabled.

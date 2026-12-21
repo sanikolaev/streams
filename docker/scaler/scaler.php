@@ -25,6 +25,8 @@ class Scaler
     private int $nextScaling = 0;
     private ?array $annotations = null;
     private string $resourceVersion = '';
+    private array $statefulSet = [];
+    private bool $checkpointLocked = false;
     private string $reason = '';
 
     private $maxBatchSize;
@@ -248,6 +250,28 @@ class Scaler
                 : ['op' => 'add', 'path' => '/metadata/annotations/'.str_replace('/', '~1', self::NEXT_SCALING_ANNOTATION), 'value' => $next],
         ];
 
+        // Opt-in observation only: bind the identities to the atomic scale-down,
+        // never to a later, possibly unrelated claim with the same name.
+        $selected = json_decode(getenv('CHECKPOINT_RETIREMENT_PIPELINES') ?: '[]', true);
+        if ($from !== null && is_array($selected) && in_array((string)$this->label, $selected, true)) {
+            $observation = $this->observeRetirement((int)$this->threads);
+            if ($observation === null) {
+                $this->log('Retaining replicas: incomplete retirement identity observation for '.$this->label);
+                return;
+            }
+            array_unshift($content, ['op' => 'test', 'path' => '/metadata/uid',
+                'value' => $observation['statefulSetUid']]);
+            $value = json_encode($observation, JSON_THROW_ON_ERROR);
+            if ($this->annotations === null) {
+                $content[count($content) - 1]['value'][ScalingDecision::RETIREMENT_ANNOTATION] = $value;
+            } else {
+                $content[] = ['op' => 'add', 'path' => '/metadata/annotations/'.str_replace('/', '~1', ScalingDecision::RETIREMENT_ANNOTATION), 'value' => $value];
+            }
+        } elseif (array_key_exists(ScalingDecision::RETIREMENT_ANNOTATION, $this->annotations ?? [])) {
+            // Do not let a new topology change leave an old observation looking current.
+            $content[] = ['op' => 'remove', 'path' => '/metadata/annotations/'.str_replace('/', '~1', ScalingDecision::RETIREMENT_ANNOTATION)];
+        }
+
         $this->log('Start scaling '.$host.' to '.(int)$this->threads.' replicas: '.$this->reason);
 
         $request = $this->curl->replaceRequest($host, json_encode($content));
@@ -262,6 +286,27 @@ class Scaler
         if ($from !== null) {
             $this->retainRemovedReplicaClaim($from);
         }
+    }
+
+    private function observeRetirement(int $to): ?array
+    {
+        $name = $this->statefulSet['metadata']['name'] ?? '';
+        if ($name !== "$this->releaseName-$this->label-pipeline") {
+            return null;
+        }
+        $pods = [];
+        $claims = [];
+        $base = "https://kubernetes.default.svc/api/v1/namespaces/$this->namespace";
+        for ($i = 0; $i <= $to; ++$i) {
+            $pod = $this->curl->get("$base/pods/$name-$i");
+            $claim = $this->curl->get("$base/persistentvolumeclaims/data-$name-$i");
+            if (($pod['status'] ?? '') !== Curl::STATUS_SUCCESS || ($claim['status'] ?? '') !== Curl::STATUS_SUCCESS) {
+                return null;
+            }
+            $pods[] = $pod['result'] ?? [];
+            $claims[] = $claim['result'] ?? [];
+        }
+        return ScalingDecision::retirementObservation($this->statefulSet, $to, $pods, $claims);
     }
 
     /**
@@ -290,6 +335,7 @@ class Scaler
         $request = $this->curl->get($host);
         $sts     = $request['result'] ?? [];
 
+        $this->statefulSet = $sts;
         $this->threads         = (int)($sts['spec']['replicas'] ?? $sts['status']['replicas'] ?? 1);
         $this->resourceVersion = (string)($sts['metadata']['resourceVersion'] ?? '');
         $this->annotations     = $sts['metadata']['annotations'] ?? null;

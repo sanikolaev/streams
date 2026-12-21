@@ -12,6 +12,86 @@ final class ScalingDecision
 {
     const CHECKPOINT_EPOCH_ANNOTATION = 'manticoresearch.com/checkpoint-epoch';
 
+    const RETIREMENT_ANNOTATION = 'manticoresearch.com/retirement-observation';
+
+    /**
+     * An observation of a normal one-step retirement. This is NOT a checkpoint,
+     * proof of replication, or authorization to delete a volume.
+     *
+     * The caller must commit it in the very same StatefulSet CAS as the scale-down.
+     * Kubernetes pod/PVC reads are not transactional with that CAS: consumers must
+     * revalidate every identity, generation and storage/checkpoint proof.
+     */
+    public static function retirementObservation(array $sts, int $to, array $pods, array $claims): ?array
+    {
+        $meta = $sts['metadata'] ?? [];
+        $from = $sts['spec']['replicas'] ?? null;
+        $name = $meta['name'] ?? '';
+        $uid = $meta['uid'] ?? '';
+        $generation = $meta['generation'] ?? null;
+        if (!is_int($from) || $to < 1 || $from !== $to + 1 || $name === '' || $uid === ''
+            || !is_int($generation) || $generation < 1 || !empty($meta['deletionTimestamp'])
+            || empty($meta['resourceVersion'])) {
+            return null;
+        }
+        if (($sts['spec']['ordinals']['start'] ?? 0) !== 0
+            || ($sts['spec']['persistentVolumeClaimRetentionPolicy']['whenScaled'] ?? 'Retain') !== 'Retain'
+            || ($sts['spec']['persistentVolumeClaimRetentionPolicy']['whenDeleted'] ?? 'Retain') !== 'Retain') {
+            return null;
+        }
+        $templates = $sts['spec']['volumeClaimTemplates'] ?? [];
+        if (count($templates) !== 1 || ($templates[0]['metadata']['name'] ?? '') !== 'data') {
+            return null;
+        }
+        $identities = [];
+        for ($i = 0; $i < $from; ++$i) {
+            $podName = $name.'-'.$i;
+            $claimName = 'data-'.$podName;
+            $pod = $pods[$i] ?? [];
+            $claim = $claims[$i] ?? [];
+            $pm = $pod['metadata'] ?? [];
+            $cm = $claim['metadata'] ?? [];
+            if (($pm['name'] ?? '') !== $podName || ($cm['name'] ?? '') !== $claimName
+                || empty($pm['uid']) || empty($cm['uid']) || !empty($pm['deletionTimestamp'])
+                || !empty($cm['deletionTimestamp']) || ($claim['status']['phase'] ?? '') !== 'Bound'
+                || empty($claim['spec']['volumeName'])) {
+                return null;
+            }
+            $owned = false;
+            foreach ($pm['ownerReferences'] ?? [] as $owner) {
+                if (($owner['kind'] ?? '') === 'StatefulSet' && ($owner['uid'] ?? '') === $uid
+                    && ($owner['controller'] ?? false) === true) {
+                    $owned = true;
+                }
+            }
+            $mounted = false;
+            foreach ($pod['spec']['volumes'] ?? [] as $volume) {
+                if (($volume['name'] ?? '') === 'data'
+                    && ($volume['persistentVolumeClaim']['claimName'] ?? '') === $claimName) {
+                    $mounted = true;
+                }
+            }
+            if (!$owned || !$mounted) {
+                return null;
+            }
+            $identities[] = [
+                'ordinal' => $i, 'podName' => $podName, 'podUid' => $pm['uid'],
+                'claimName' => $claimName, 'claimUid' => $cm['uid'],
+                'volumeName' => $claim['spec']['volumeName'],
+            ];
+        }
+        foreach (['podUid', 'claimUid', 'volumeName'] as $key) {
+            if (count(array_unique(array_column($identities, $key))) !== count($identities)) {
+                return null;
+            }
+        }
+        return [
+            'version' => 1, 'purpose' => 'observation-only', 'id' => bin2hex(random_bytes(16)),
+            'statefulSetUid' => $uid, 'generationBefore' => $generation,
+            'from' => $from, 'to' => $to, 'replicas' => $identities,
+        ];
+    }
+
     /* Scale up when the group needs more than this many seconds to drain its lag */
     const SCALE_UP_LAG_TIME = 10;
     /* Scale down only when the group drains its lag faster than this (hysteresis) */

@@ -6,6 +6,10 @@ on:
       - 'helm-chart/templates/checkpoint-guard.yaml'
       - 'helm-chart/values.yaml'
       - 'backup/checkpoint-topology.py'
+      - 'backup/test_checkpoint_topology.py'
+      - 'docker/scaler/decision.php'
+      - 'docker/scaler/scaler.php'
+      - 'helm-chart/templates/deployment-scaler.yaml'
       - '.github/scripts/k8s/verify-checkpoint-topology.py'
       - '.github/workflows/checkpoint-topology.yml'
   workflow_dispatch:
@@ -29,6 +33,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310
       - uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d
+      - name: Offline retirement status tests
+        run: python3 -m unittest discover -s backup -p test_checkpoint_topology.py -v
       - run: bash .github/scripts/materialize-chart-version.sh
       - run: bash .github/scripts/k8s/install-k3s.sh
       - name: Create disposable pipeline with real Streams RBAC

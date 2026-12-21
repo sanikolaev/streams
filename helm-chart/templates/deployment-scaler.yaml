@@ -45,6 +45,14 @@ spec:
           value: {{ .Release.Name }}
         - name: SCALE_DELAY
           value: "{{ .Values.scaler.scaleDelay }}"
+        {{- if and .Values.checkpointGuard.enabled .Values.checkpointGuard.recordRetirementObservations }}
+        {{- $selected := list }}
+        {{- range .Values.checkpointGuard.pipelineIds }}
+        {{- $selected = append $selected (printf "m%s" (toString .)) }}
+        {{- end }}
+        - name: CHECKPOINT_RETIREMENT_PIPELINES
+          value: {{ $selected | toJson | quote }}
+        {{- end }}
         readinessProbe:
           {{- if .Values.scaler.readinessProbe.enabled }}
           {{- include "manticore-streams.render" (dict "value" (omit .Values.scaler.readinessProbe "enabled") "context" $) | nindent 8 }}

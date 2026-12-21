@@ -12,6 +12,7 @@ import sys
 import uuid
 
 ANNOTATION = "manticoresearch.com/checkpoint-epoch"
+RETIREMENT = "manticoresearch.com/retirement-observation"
 POINTER = "/metadata/annotations/" + ANNOTATION.replace("~", "~0").replace("/", "~1")
 
 
@@ -55,6 +56,41 @@ def add_epoch(sts, epoch):
     return {"op": "add", "path": POINTER, "value": epoch}
 
 
+def retirement_status(sts):
+    """Read a diagnostic observation; even a current one never authorizes cleanup."""
+    meta = sts["metadata"]
+    raw = meta.get("annotations", {}).get(RETIREMENT)
+    if raw is None:
+        return {"state": "none", "cleanupAuthorized": False}
+    try:
+        record = json.loads(raw)
+        if (record["version"] != 1 or record["purpose"] != "observation-only"
+                or not re.fullmatch(r"[0-9a-f]{32}", record["id"])
+                or type(record["generationBefore"]) is not int
+                or type(record["from"]) is not int or type(record["to"]) is not int
+                or record["from"] != record["to"] + 1 or record["to"] < 1
+                or len(record["replicas"]) != record["from"]):
+            raise ValueError("malformed observation")
+        identities = record["replicas"]
+        for ordinal, entry in enumerate(identities):
+            pod = f'{meta["name"]}-{ordinal}'
+            if (entry["ordinal"] != ordinal or entry["podName"] != pod
+                    or entry["claimName"] != "data-" + pod
+                    or any(not isinstance(entry[k], str) or not entry[k]
+                           for k in ("podUid", "claimUid", "volumeName"))):
+                raise ValueError("malformed replica identity")
+        for key in ("podUid", "claimUid", "volumeName"):
+            if len({e[key] for e in identities}) != len(identities):
+                raise ValueError("duplicate replica identity")
+    except (ValueError, KeyError, TypeError):
+        return {"state": "invalid", "cleanupAuthorized": False}
+    current = (record["statefulSetUid"] == meta["uid"]
+               and record["generationBefore"] + 1 == meta.get("generation")
+               and record["to"] == sts["spec"]["replicas"])
+    return {"state": "observed-topology-only" if current else "stale",
+            "observation": record, "cleanupAuthorized": False}
+
+
 def describe(sts):
     return {
         "name": sts["metadata"]["name"],
@@ -62,6 +98,7 @@ def describe(sts):
         "epoch": sts["metadata"].get("annotations", {}).get(ANNOTATION),
         "replicas": sts["spec"]["replicas"],
         "resourceVersion": sts["metadata"]["resourceVersion"],
+        "retirement": retirement_status(sts),
     }
 
 
